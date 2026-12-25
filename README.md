@@ -32,7 +32,7 @@ Everything stays in one folder:
       README.md
       fonts/        Yatra One, the logo typeface (OFL.txt is its licence)
       logo.svg      the logo
-      state.json    last used styles, created when you press t or b
+      state.json    your settings, saved when you change them
 
 From inside it:
 
@@ -52,11 +52,16 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 | Key | Action |
 |---|---|
 | `/` | search and play a song |
+| `a` | search and add a song to the queue |
+| `n` | play the next queued song |
+| `u` | show the queue |
+| `p` | show playlists |
 | `space` | pause or resume |
 | left, right | seek 5 seconds |
 | `[`, `]` | shift lyric timing by 0.25 s |
 | `t` | next text style |
 | `b` | next bar style |
+| `,` | settings menu (up/down to move, left/right to change, esc to close) |
 | `s` | stop playback started by lahar |
 | `q` | quit |
 
@@ -112,3 +117,26 @@ other people's files before using them.
 - **No lyrics:** they come from [LRCLIB](https://lrclib.net), which may not
   have the track.
 - **No cover colours:** local files played through lahar are not supported yet.
+
+## Themes
+
+Pick one in the settings menu (`,`) or with `--theme`. `cover` (default) follows
+the album art, `terminal` uses your terminal's colours, and `lahar`, `mocha`,
+`gruvbox`, `nord`, `tokyo` and `mono` are fixed. Add your own in `styles.py`:
+
+    theme("sunset", [(255, 95, 109), (255, 195, 113), (162, 102, 180)])
+
+## Queue and playlists
+
+Queued songs play one after another. The queue is not kept after you quit;
+press `w` in the queue view to save it as a playlist.
+
+A playlist is a text file in `playlists/` with one `Artist - Title` per line.
+Delete the file to delete the playlist.
+
+To import from Spotify, export the playlist as CSV with
+[Exportify](https://exportify.app/), then press `p`, `i` and enter the file's
+path, or run:
+
+    lahar --import ~/Downloads/my_playlist.csv
+    lahar --playlist my_playlist

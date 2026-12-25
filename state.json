@@ -1,1 +1,1 @@
-{"text": "wave", "bars": "silk"}
+{"theme": "gruvbox", "text": "wave", "bars": "silk", "motes": true, "neighbours": true, "progress": true, "hints": true}

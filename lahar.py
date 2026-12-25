@@ -7,8 +7,8 @@
 Needs: mpv, yt-dlp (to play), playerctl (to follow other players).
 Nicer with: python-pillow (big lyrics), cava (real spectrum).
 """
-import argparse, codecs, colorsys, functools, io, json, math, os, re, select, shutil, signal, socket, subprocess
-import sys, tempfile, termios, threading, time, tty, unicodedata
+import argparse, codecs, colorsys, csv, functools, io, json, math, os, re, select, shutil, signal, socket, subprocess
+import random, sys, tempfile, termios, threading, time, tty, unicodedata
 import urllib.parse, urllib.request
 from types import SimpleNamespace
 
@@ -710,42 +710,246 @@ class Styles:
             return table[default](*args)
 
 
-def draw_menu(c, styles):
-    w = min(46, c.cols)
-    shown = max(1, min(len(MENU), c.rows - 6))
-    first = max(0, min(styles.row - shown // 2, len(MENU) - shown))
-    h = shown + 6
+# ---- queue and playlists ------------------------------------------------
+# A playlist is a text file in playlists/, one "Artist - Title" per line.
+def playlist_dir():
+    return os.path.join(HERE, "playlists")
+
+
+def playlist_names():
+    try:
+        return sorted(f[:-4] for f in os.listdir(playlist_dir()) if f.endswith(".txt"))
+    except OSError:
+        return []
+
+
+def load_playlist(name):
+    with open(os.path.join(playlist_dir(), name + ".txt"), encoding="utf-8") as f:
+        return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+
+
+def save_playlist(name, songs):
+    """Returns the name used. Never overwrites an existing playlist."""
+    base = re.sub(r"[^\w .-]", "_", name).strip(" .") or "playlist"
+    os.makedirs(playlist_dir(), exist_ok=True)
+    name, n = base, 2
+    while os.path.exists(os.path.join(playlist_dir(), name + ".txt")):
+        name, n = f"{base} {n}", n + 1
+    with open(os.path.join(playlist_dir(), name + ".txt"), "w", encoding="utf-8") as f:
+        f.writelines(song + "\n" for song in songs)
+    return name
+
+
+def import_playlist(path, name=None):
+    """Import a Spotify CSV export (e.g. from Exportify) or a plain list."""
+    path = os.path.expanduser(path.strip().strip("'\""))  # dragged-in paths are quoted
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        if path.lower().endswith(".csv"):
+            rows = csv.DictReader(f)
+            keys = {k.strip().lower(): k for k in rows.fieldnames or []}
+            title = keys.get("track name")
+            artist = keys.get("artist name(s)") or keys.get("artist name")
+            if not title:
+                raise ValueError("no 'Track Name' column in this CSV")
+            songs = []
+            for row in rows:
+                who = ", ".join((row.get(artist) or "").split(";"))
+                what = (row[title] or "").strip()
+                if what:
+                    songs.append(f"{who} - {what}" if who else what)
+        else:
+            songs = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    if not songs:
+        raise ValueError("no songs found")
+    name = save_playlist(name or os.path.splitext(os.path.basename(path))[0], songs)
+    return name, len(songs)
+
+
+class Library:
+    """The queue, the two list panels, and short status messages."""
+
+    def __init__(self, play):
+        self.play, self.queue = play, []
+        self.view, self.row = None, 0  # view is None, "queue" or "lists"
+        self.message, self.until = "", 0
+
+    def say(self, message):
+        self.message, self.until = message, time.monotonic() + 4
+
+    def open(self, view):
+        self.view, self.row = view, 0
+
+    def next(self):
+        if not self.queue:
+            return self.say("the queue is empty")
+        if not self.play(self.queue[0]):
+            return self.say("playing needs mpv and yt-dlp")
+        self.queue.pop(0)
+
+    def add(self, songs, busy):
+        self.queue += songs
+        if not busy:
+            self.next()
+
+    def rows(self):
+        return self.queue if self.view == "queue" else playlist_names()
+
+    def submit(self, prompt, text, busy):
+        """Act on a finished text prompt."""
+        if not text:
+            return
+        try:
+            if prompt == "play":
+                if not self.play(text):
+                    self.say("playing needs mpv and yt-dlp")
+            elif prompt == "add":
+                self.say(f"queued: {text}")
+                self.add([text], busy)
+            elif prompt == "import":
+                name, n = import_playlist(text)
+                self.say(f"imported {n} songs into '{name}'")
+                self.open("lists")
+            elif prompt == "save as":
+                self.say(f"saved '{save_playlist(text, self.queue)}'")
+        except (OSError, ValueError, csv.Error) as e:
+            self.say(f"{prompt} failed: {e}")
+
+    def key(self, k, busy):
+        """Handle a key in an open panel. Returns a prompt to start, or None."""
+        rows = self.rows()
+        if k in ("q", "\x1b") or k == {"queue": "u", "lists": "p"}[self.view]:
+            self.view = None
+        elif k in ("\x1b[A", "k"):
+            self.row -= 1
+        elif k in ("\x1b[B", "j"):
+            self.row += 1
+        elif self.view == "lists" and k == "i":
+            return "import"
+        elif self.view == "lists" and rows and k in ("\r", "\n", "e", "z"):
+            try:
+                songs = load_playlist(rows[self.row])
+            except (OSError, ValueError) as e:
+                return self.say(f"couldn't open playlist: {e}")
+            if not songs:
+                return self.say("that playlist is empty")
+            if k == "z":
+                random.shuffle(songs)
+            if k == "e":
+                self.say(f"queued {len(songs)} songs")
+                self.add(songs, busy)
+            else:  # replace the queue and start now
+                self.queue = songs
+                self.next()
+                self.view = None
+        elif self.view == "queue":
+            if k == "w" and self.queue:
+                return "save as"
+            if k == "c":
+                self.queue.clear()
+            elif k == "z":
+                random.shuffle(self.queue)
+            elif rows and k in ("d", "\r", "\n"):
+                song = self.queue.pop(self.row)
+                if k != "d" and not self.play(song):
+                    self.queue.insert(self.row, song)
+                    self.say("playing needs mpv and yt-dlp")
+            elif rows and k in ("J", "K"):
+                other = self.row + (1 if k == "J" else -1)
+                if 0 <= other < len(rows):
+                    q = self.queue
+                    q[self.row], q[other] = q[other], q[self.row]
+                    self.row = other
+        self.row = max(0, min(self.row, len(self.rows()) - 1))
+
+
+def fit(s, cols):
+    if width(s) <= cols:
+        return s
+    while s and width(s) > cols - 1:
+        s = s[:-1]
+    return s + "…"
+
+
+def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
+    """A boxed, scrolling list. rows are (label, value) pairs."""
+    w = min(56, c.cols)
+    extra = 4 + len(footer) + swatch
+    shown = max(1, min(len(rows), c.rows - extra, 12)) if rows else 1
+    first = max(0, min(selected - shown // 2, len(rows) - shown))
+    h = shown + extra
     x0, y0 = (c.cols - w) // 2, max(0, (c.rows - h) // 2)
 
     def put(x, y, s, colour, bold=False):
-        for n, ch in enumerate(s[:w - (x - x0)]):
-            if 0 <= x + n < c.cols and 0 <= y < c.rows:
-                c.cells[y][x + n] = (ch, colour, bold)
+        if not 0 <= y < c.rows:
+            return
+        for ch in s:
+            n = cw(ch)
+            if not n:  # vowel signs and accents join the character before
+                if x > 0:
+                    px = x - 2 if c.cells[y][x - 1][0] == "" else x - 1
+                    prev, col, bo = c.cells[y][px]
+                    c.cells[y][px] = (prev + ch, col, bo)
+                continue
+            if x + n > min(c.cols, x0 + w):
+                break
+            c.cells[y][x] = (ch, colour, bold)
+            if n == 2:
+                c.cells[y][x + 1] = ("", colour, bold)
+            x += n
 
     for y in range(y0, min(c.rows, y0 + h)):
+        # don't leave half of a wide character poking into the panel
+        if x0 and width(c.cells[y][x0 - 1][0]) == 2:
+            c.cells[y][x0 - 1] = (" ", None, False)
+        if x0 + w < c.cols and c.cells[y][x0 + w][0] == "":
+            c.cells[y][x0 + w] = (" ", None, False)
         for x in range(x0, x0 + w):
             c.dots.pop((x, y), None)
         edge = "╭╮" if y == y0 else "╰╯" if y == y0 + h - 1 else "││"
-        fill = "─" if edge != "││" else " "
-        put(x0, y, edge[0] + fill * (w - 2) + edge[1], GREY)
-    put(x0 + 3, y0, " settings ", mix(0.5), True)
-    for n in range(shown):
+        put(x0, y, edge[0] + ("─" if edge != "││" else " ") * (w - 2) + edge[1], GREY)
+    put(x0 + 3, y0, f" {title} ", mix(0.5), True)
+    if not rows:
+        put(x0 + 4, y0 + 2, empty, GREY)
+    for n in range(min(shown, len(rows))):
         i = first + n
-        key, label = MENU[i]
-        on, y = i == styles.row, y0 + 2 + n
+        label, value = rows[i]
+        on, y = i == selected, y0 + 2 + n
+        value = f"‹ {value} ›" if on and value else f"{value}  " if value else ""
+        label = fit(label, w - 8 - width(value))
         put(x0 + 2, y, ("› " if on else "  ") + label, mix(0) if on else WHITE, on)
-        if key:
-            v = styles.choice[key]
-            v = ("on" if v else "off") if isinstance(v, bool) else v[:14]
-            v = f"‹ {v} ›" if on else f"{v}  "
-            put(x0 + w - 3 - width(v), y, v, mix(1) if on else GREY, on)
-    # swatch of the colours in use
-    for n in range(w - 8):
-        put(x0 + 4 + n, y0 + shown + 3, "━", mix(n / (w - 9)))
-    put(x0 + 3, y0 + shown + 4, "↑↓ move   ←→ change   esc close", GREY)
+        put(x0 + w - 3 - width(value), y, value, mix(1) if on else GREY, on)
+    y = y0 + shown + 3
+    if swatch:  # the colours in use
+        for n in range(w - 8):
+            put(x0 + 4 + n, y, "━", mix(n / (w - 9)))
+        y += 1
+    for n, text in enumerate(footer):
+        put(x0 + 3, y + n, text, GREY)
 
 
-def render(st, lyr, offset, typing, bands, styles):
+def draw_library(c, lib):
+    if lib.view == "queue":
+        rows = [(f"{n}. {song}", "") for n, song in enumerate(lib.queue, 1)]
+        draw_panel(c, f"queue ({len(rows)})", rows, lib.row,
+                   ["enter play  d remove  J/K reorder",
+                    "z shuffle  c clear  w save  esc close"], "empty, press a to add a song")
+    elif lib.view == "lists":
+        rows = [(name, "") for name in playlist_names()]
+        draw_panel(c, "playlists", rows, lib.row,
+                   ["enter play  z shuffle play  e add to queue",
+                    "i import Spotify CSV  esc close"], "none yet, press i to import one")
+
+
+def draw_menu(c, styles):
+    rows = []
+    for key, label in MENU:
+        v = styles.choice[key] if key else ""
+        v = ("on" if v else "off") if isinstance(v, bool) else v[:14]
+        rows.append((label, v))
+    draw_panel(c, "settings", rows, styles.row, ["↑↓ move   ←→ change   esc close"], swatch=True)
+
+
+def render(st, lyr, offset, typing, bands, styles, lib, prompt):
     cols, rows = shutil.get_terminal_size()
     c = Canvas(cols, rows)
     use_inks(styles.choice["theme"])
@@ -806,17 +1010,23 @@ def render(st, lyr, offset, typing, bands, styles):
                 info += f" · offset {offset:+.1f}s"
             c.text(rows - 2, info, grey)
 
-    if styles.error:
-        c.text(0, styles.error[:cols], (240, 130, 130))
+    if lib.view:
+        draw_library(c, lib)
     if styles.row is not None:
         draw_menu(c, styles)
+    if styles.error:
+        c.text(0, styles.error[:cols], (240, 130, 130))
+    elif time.monotonic() < lib.until:
+        c.text(0, fit(lib.message, cols), mix(1))
     if typing is None:
         if styles.choice["hints"]:
-            hint = (f"/ search  space pause  [ ] sync  t:{styles.choice['text']}  "
-                    f"b:{styles.choice['bars']}  , settings  q quit")
-            c.text(rows - 1, hint if width(hint) <= cols else "/ search  , settings  q quit", grey)
+            queued = f" ({len(lib.queue)})" if lib.queue else ""
+            hint = (f"/ play  a add  n next  u queue{queued}  p playlists  "
+                    "space pause  , settings  q quit")
+            c.text(rows - 1, fit(hint if width(hint) <= cols else
+                                 "/ play  u queue  p lists  , settings  q quit", cols), grey)
     else:
-        c.text(rows - 1, f"play › {typing[-(cols - 10):]}█", mix(0), True)
+        c.text(rows - 1, f"{prompt} › {typing[-(cols - 12):]}█", mix(0), True)
 
     sys.stdout.write("\x1b[?2026h\x1b[H" + c.output() + "\x1b[?2026l")
     sys.stdout.flush()
@@ -828,12 +1038,23 @@ def main():
     parser.add_argument("-t", "--text", choices=TEXT_STYLES, help="text style")
     parser.add_argument("-b", "--bars", choices=BAR_STYLES, help="bar style")
     parser.add_argument("--theme", choices=THEMES, help="colour theme")
+    parser.add_argument("-p", "--playlist", help="play a saved playlist")
+    parser.add_argument("--import", dest="import_file", metavar="FILE",
+                        help="import a Spotify CSV or a text list, then exit")
     parser.add_argument("song", nargs="*", help="song to search for and play")
     opts = parser.parse_args()
+    if opts.import_file:
+        try:
+            name, n = import_playlist(opts.import_file)
+        except (OSError, ValueError, csv.Error) as e:
+            sys.exit(f"lahar: import failed: {e}")
+        print(f"imported {n} songs into '{name}'")
+        return
     if not sys.stdin.isatty():
         sys.exit("lahar: run me in a terminal")
     mpv, mpris = Mpv(), Mpris()
     cache, offset, typing, last_key = {}, 0.0, None, None
+    prompt = "play"
     decoder = codecs.getincrementaldecoder("utf-8")("ignore")
 
     def play(q):
@@ -842,8 +1063,15 @@ def main():
             return True
         return False
 
-    if opts.song and not play(" ".join(opts.song)):
-        sys.exit("lahar: playing needs mpv and yt-dlp")
+    lib = Library(play)
+    if opts.playlist:
+        try:
+            lib.queue = load_playlist(opts.playlist)
+        except (OSError, ValueError) as e:
+            sys.exit(f"lahar: can't open playlist: {e}")
+    if opts.song or lib.queue:
+        if not play(" ".join(opts.song) if opts.song else lib.queue.pop(0)):
+            sys.exit("lahar: playing needs mpv and yt-dlp")
 
     def fetch(key, *args):
         cache[key] = find_lyrics(*args)
@@ -861,6 +1089,12 @@ def main():
         styles = Styles(opts.text, opts.bars, style_error, opts.theme)
         sys.stdout.write("\x1b[?1049h\x1b[?25l")
         while True:
+            if mpv.proc is not None and not mpv.alive():  # song ended, not stopped by us
+                if mpv.proc.returncode:
+                    lib.say(f"couldn't play: {mpv.query}")
+                mpv.proc = None
+                if lib.queue:
+                    lib.next()
             st = mpv.state() if mpv.alive() else mpris.state()
             lyr = None
             if st and not st.get("loading"):
@@ -875,7 +1109,7 @@ def main():
                 lyr = cache[key]
             playing = bool(st) and not st.get("paused", True)
             covers.update(st.get("art") if st else "", (THEMES.get(styles.choice["theme"]) or [None])[0])
-            render(st, lyr, offset, typing, spectrum.bands(playing), styles)
+            render(st, lyr, offset, typing, spectrum.bands(playing), styles, lib, prompt)
 
             if not select.select([fd], [], [], 0.03)[0]:
                 continue
@@ -888,10 +1122,8 @@ def main():
                     continue
                 for ch in data:
                     if ch in "\r\n":
-                        if typing.strip() and not play(typing.strip()):
-                            typing = "install mpv and yt-dlp first"
-                        else:
-                            typing = None
+                        lib.submit(prompt, typing.strip(), mpv.alive())
+                        typing = None
                         break
                     if ch in "\x7f\b":
                         typing = typing[:-1]
@@ -902,12 +1134,23 @@ def main():
                     if styles.row is None:
                         break
                     styles.key(k)
+            elif lib.view:
+                for k in re.findall(r"\x1b\[[A-D]|.", data, re.S):
+                    if not lib.view or typing is not None:
+                        break
+                    wanted = lib.key(k, mpv.alive())
+                    if wanted:
+                        prompt, typing = wanted, ""
             elif data == ",":
                 styles.row = 0
             elif data == "q":
                 break
-            elif data == "/":
-                typing = ""
+            elif data in ("/", "a"):
+                prompt, typing = "play" if data == "/" else "add", ""
+            elif data == "n":
+                lib.next()
+            elif data in ("u", "p"):
+                lib.open("queue" if data == "u" else "lists")
             elif data == "t":
                 styles.cycle("text", TEXT_STYLES)
             elif data == "b":
