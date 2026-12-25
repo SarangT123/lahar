@@ -54,6 +54,7 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 | `/` | search and play a song |
 | `a` | search and add a song to the queue |
 | `n` | play the next queued song |
+| `+` | add the current song to a playlist |
 | `u` | show the queue |
 | `p` | show playlists |
 | `space` | pause or resume |
@@ -132,7 +133,10 @@ Queued songs play one after another. The queue is not kept after you quit;
 press `w` in the queue view to save it as a playlist.
 
 A playlist is a text file in `playlists/` with one `Artist - Title` per line.
-Delete the file to delete the playlist.
+
+In the playlists view (`p`), `n` makes a playlist, `r` renames it, `x` twice
+deletes it and `o` opens it. Inside one, `a` adds a song, `d` removes it, `J`/`K`
+move it, `e` queues it and `+` copies it to another playlist.
 
 To import from Spotify, export the playlist as CSV with
 [Exportify](https://exportify.app/), then press `p`, `i` and enter the file's

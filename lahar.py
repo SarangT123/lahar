@@ -728,9 +728,27 @@ def load_playlist(name):
         return [l.strip() for l in f if l.strip() and not l.startswith("#")]
 
 
+def playlist_path(name):
+    return os.path.join(playlist_dir(), name + ".txt")
+
+
+def safe_name(name):
+    return re.sub(r"[^\w .-]", "_", name).strip(" .") or "playlist"
+
+
+def write_playlist(name, songs):
+    """Replace a playlist's songs, keeping any # comment lines."""
+    path = playlist_path(name)
+    with open(path, encoding="utf-8") as f:
+        notes = [l.rstrip("\n") for l in f if l.startswith("#")]
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.writelines(line + "\n" for line in notes + songs)
+    os.replace(path + ".tmp", path)  # a crash can't leave half a playlist
+
+
 def save_playlist(name, songs):
     """Returns the name used. Never overwrites an existing playlist."""
-    base = re.sub(r"[^\w .-]", "_", name).strip(" .") or "playlist"
+    base = safe_name(name)
     os.makedirs(playlist_dir(), exist_ok=True)
     name, n = base, 2
     while os.path.exists(os.path.join(playlist_dir(), name + ".txt")):
@@ -766,18 +784,21 @@ def import_playlist(path, name=None):
 
 
 class Library:
-    """The queue, the two list panels, and short status messages."""
+    """The queue, the list panels, and short status messages."""
 
     def __init__(self, play):
         self.play, self.queue = play, []
-        self.view, self.row = None, 0  # view is None, "queue" or "lists"
+        self.view, self.row = None, 0  # None, "queue", "lists", "songs" or "pick"
+        self.name, self.songs = "", []  # the playlist open in "songs"
+        self.current, self.pending, self.back = "", "", None  # for "pick"
+        self.doomed = None  # playlist waiting for a second x
         self.message, self.until = "", 0
 
     def say(self, message):
         self.message, self.until = message, time.monotonic() + 4
 
-    def open(self, view):
-        self.view, self.row = view, 0
+    def open(self, view, row=0):
+        self.view, self.row, self.doomed = view, row, None
 
     def next(self):
         if not self.queue:
@@ -792,7 +813,41 @@ class Library:
             self.next()
 
     def rows(self):
-        return self.queue if self.view == "queue" else playlist_names()
+        if self.view == "queue":
+            return self.queue
+        return self.songs if self.view == "songs" else playlist_names()
+
+    def show(self, name):
+        try:
+            self.songs = load_playlist(name)
+        except (OSError, ValueError) as e:
+            return self.say(f"couldn't open playlist: {e}")
+        self.name = name
+        self.open("songs")
+
+    def pick(self, song):
+        """Ask which playlist to put a song in."""
+        if not song:
+            return self.say("nothing is playing")
+        if self.view != "pick":
+            self.back = (self.view, self.row)
+        self.pending = song
+        self.open("pick")
+
+    def done_picking(self):
+        self.open(*self.back)
+
+    def put(self, name, song):
+        try:
+            songs = load_playlist(name)
+            if song in songs:
+                return self.say(f"already in '{name}'")
+            write_playlist(name, songs + [song])
+        except (OSError, ValueError) as e:
+            return self.say(f"couldn't add: {e}")
+        if name == self.name:
+            self.songs = songs + [song]
+        self.say(f"added to '{name}'")
 
     def submit(self, prompt, text, busy):
         """Act on a finished text prompt."""
@@ -811,55 +866,130 @@ class Library:
                 self.open("lists")
             elif prompt == "save as":
                 self.say(f"saved '{save_playlist(text, self.queue)}'")
-        except (OSError, ValueError, csv.Error) as e:
+            elif prompt == "new playlist":
+                adding = self.view == "pick"
+                name = save_playlist(text, [self.pending] if adding else [])
+                self.say(f"created '{name}'")
+                if adding:
+                    self.done_picking()
+                else:
+                    self.show(name)
+            elif prompt == "add song":
+                self.put(self.name, text)
+            elif prompt == "rename":
+                old, new = playlist_names()[self.row], safe_name(text)
+                if os.path.exists(playlist_path(new)):
+                    return self.say(f"'{new}' already exists")
+                os.rename(playlist_path(old), playlist_path(new))
+                self.open("lists", playlist_names().index(new))
+        except (OSError, ValueError, IndexError, csv.Error) as e:
             self.say(f"{prompt} failed: {e}")
 
     def key(self, k, busy):
         """Handle a key in an open panel. Returns a prompt to start, or None."""
         rows = self.rows()
-        if k in ("q", "\x1b") or k == {"queue": "u", "lists": "p"}[self.view]:
-            self.view = None
+        chosen = rows[self.row] if self.row < len(rows) else None
+        enter = k in ("\r", "\n")
+        doomed, self.doomed = self.doomed, None
+        if k in ("q", "\x1b") or k == {"queue": "u", "lists": "p"}.get(self.view):
+            if self.view == "pick":
+                self.done_picking()
+            elif self.view == "songs":
+                self.open("lists")
+            else:
+                self.view = None
         elif k in ("\x1b[A", "k"):
             self.row -= 1
         elif k in ("\x1b[B", "j"):
             self.row += 1
-        elif self.view == "lists" and k == "i":
-            return "import"
-        elif self.view == "lists" and rows and k in ("\r", "\n", "e", "z"):
-            try:
-                songs = load_playlist(rows[self.row])
-            except (OSError, ValueError) as e:
-                return self.say(f"couldn't open playlist: {e}")
-            if not songs:
-                return self.say("that playlist is empty")
-            if k == "z":
-                random.shuffle(songs)
-            if k == "e":
-                self.say(f"queued {len(songs)} songs")
-                self.add(songs, busy)
-            else:  # replace the queue and start now
-                self.queue = songs
-                self.next()
-                self.view = None
-        elif self.view == "queue":
-            if k == "w" and self.queue:
+        elif self.view == "pick":
+            if k == "n":
+                return "new playlist"
+            if enter and chosen:
+                self.put(chosen, self.pending)
+                self.done_picking()
+        elif self.view == "lists":
+            if k == "i":
+                return "import"
+            if k == "n":
+                return "new playlist"
+            if not chosen:
+                return
+            if k == "r":
+                return "rename"
+            if k in ("o", "\x1b[C"):
+                self.show(chosen)
+            elif k == "x":
+                if doomed != chosen:
+                    self.doomed = chosen
+                    self.say(f"press x again to delete '{chosen}'")
+                else:
+                    try:
+                        os.remove(playlist_path(chosen))
+                        self.say(f"deleted '{chosen}'")
+                    except OSError as e:
+                        self.say(f"couldn't delete: {e}")
+            elif enter or k in ("e", "z"):
+                try:
+                    songs = load_playlist(chosen)
+                except (OSError, ValueError) as e:
+                    return self.say(f"couldn't open playlist: {e}")
+                if not songs:
+                    return self.say("that playlist is empty")
+                if k == "z":
+                    random.shuffle(songs)
+                if k == "e":
+                    self.say(f"queued {len(songs)} songs")
+                    self.add(songs, busy)
+                else:  # replace the queue and start now
+                    self.queue = songs
+                    self.next()
+                    self.view = None
+        else:  # a list of songs: the queue, or one playlist
+            saved = self.view == "songs"
+            if k in ("\x1b[D", "h") and saved:
+                self.open("lists")
+            elif k == "a":
+                return "add song" if saved else "add"
+            elif k == "w" and not saved and rows:
                 return "save as"
-            if k == "c":
+            elif k == "+" and chosen:
+                self.pick(chosen)
+            elif k == "e" and saved and chosen:
+                self.say(f"queued: {chosen}")
+                self.add([chosen], busy)
+            elif k == "c" and not saved:
                 self.queue.clear()
-            elif k == "z":
+            elif k == "z" and not saved:
                 random.shuffle(self.queue)
-            elif rows and k in ("d", "\r", "\n"):
-                song = self.queue.pop(self.row)
-                if k != "d" and not self.play(song):
-                    self.queue.insert(self.row, song)
+            elif enter and chosen:
+                if not self.play(chosen):
                     self.say("playing needs mpv and yt-dlp")
-            elif rows and k in ("J", "K"):
-                other = self.row + (1 if k == "J" else -1)
-                if 0 <= other < len(rows):
-                    q = self.queue
-                    q[self.row], q[other] = q[other], q[self.row]
-                    self.row = other
+                elif saved:  # carry on through the rest of the playlist
+                    self.queue = rows[self.row + 1:]
+                else:
+                    self.queue.pop(self.row)
+            elif k in ("d", "J", "K") and chosen:
+                new, row = list(rows), self.row
+                if k == "d":
+                    del new[row]
+                else:
+                    other = row + (1 if k == "J" else -1)
+                    if not 0 <= other < len(new):
+                        return
+                    new[row], new[other] = new[other], new[row]
+                    row = other
+                if saved:
+                    try:
+                        write_playlist(self.name, new)
+                    except OSError as e:
+                        return self.say(f"couldn't save playlist: {e}")
+                    self.songs = new
+                else:
+                    self.queue = new
+                self.row = row
         self.row = max(0, min(self.row, len(self.rows()) - 1))
+
 
 
 def fit(s, cols):
@@ -874,7 +1004,7 @@ def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
     """A boxed, scrolling list. rows are (label, value) pairs."""
     w = min(56, c.cols)
     extra = 4 + len(footer) + swatch
-    shown = max(1, min(len(rows), c.rows - extra, 12)) if rows else 1
+    shown = max(1, min(len(rows), c.rows - extra - 2, 12)) if rows else 1
     first = max(0, min(selected - shown // 2, len(rows) - shown))
     h = shown + extra
     x0, y0 = (c.cols - w) // 2, max(0, (c.rows - h) // 2)
@@ -928,16 +1058,25 @@ def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
 
 
 def draw_library(c, lib):
+    songs = [(f"{n}. {song}", "") for n, song in enumerate(lib.rows(), 1)]
+    names = [(name, "") for name in playlist_names()]
     if lib.view == "queue":
-        rows = [(f"{n}. {song}", "") for n, song in enumerate(lib.queue, 1)]
-        draw_panel(c, f"queue ({len(rows)})", rows, lib.row,
-                   ["enter play  d remove  J/K reorder",
-                    "z shuffle  c clear  w save  esc close"], "empty, press a to add a song")
+        draw_panel(c, f"queue ({len(songs)})", songs, lib.row,
+                   ["enter play  d remove  J/K reorder", "a add  + to playlist  w save all",
+                    "z shuffle  c clear  esc close"], "empty, press a to add a song")
+    elif lib.view == "songs":
+        draw_panel(c, fit(lib.name, 30), songs, lib.row,
+                   ["enter play from here  e queue", "a add  d remove  J/K reorder",
+                    "+ copy to playlist  esc back"], "empty, press a to add a song")
+    elif lib.view == "pick":
+        draw_panel(c, "add to playlist", names, lib.row,
+                   [fit(lib.pending, min(50, c.cols - 6)), "enter add  n new  esc cancel"],
+                   "none yet, press n to make one")
     elif lib.view == "lists":
-        rows = [(name, "") for name in playlist_names()]
-        draw_panel(c, "playlists", rows, lib.row,
-                   ["enter play  z shuffle play  e add to queue",
-                    "i import Spotify CSV  esc close"], "none yet, press i to import one")
+        draw_panel(c, "playlists", names, lib.row,
+                   ["enter play  z shuffle  e queue  o open",
+                    "n new  r rename  x delete", "i import Spotify CSV  esc close"],
+                   "none yet, press n to make one")
 
 
 def draw_menu(c, styles):
@@ -1021,12 +1160,12 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt):
     if typing is None:
         if styles.choice["hints"]:
             queued = f" ({len(lib.queue)})" if lib.queue else ""
-            hint = (f"/ play  a add  n next  u queue{queued}  p playlists  "
+            hint = (f"/ play  a add  + save  n next  u queue{queued}  p lists  "
                     "space pause  , settings  q quit")
             c.text(rows - 1, fit(hint if width(hint) <= cols else
                                  "/ play  u queue  p lists  , settings  q quit", cols), grey)
     else:
-        c.text(rows - 1, f"{prompt} › {typing[-(cols - 12):]}█", mix(0), True)
+        c.text(rows - 1, f"{prompt} › {typing[-max(1, cols - len(prompt) - 5):]}█", mix(0), True)
 
     sys.stdout.write("\x1b[?2026h\x1b[H" + c.output() + "\x1b[?2026l")
     sys.stdout.flush()
@@ -1107,6 +1246,14 @@ def main():
                     threading.Thread(target=fetch, daemon=True, args=(
                         key, artist, st["title"], st["dur"], st["query"])).start()
                 lyr = cache[key]
+            # for mpv, keep the words that found the song, so it plays the same again
+            lib.current = ""
+            if st and st.get("source", "mpv") == "mpv":
+                lib.current = mpv.query
+                if "://" in lib.current and not st.get("loading"):
+                    lib.current = clean(st["title"])
+            elif st:
+                lib.current = " - ".join(filter(None, (st["artist"], clean(st["title"]))))
             playing = bool(st) and not st.get("paused", True)
             covers.update(st.get("art") if st else "", (THEMES.get(styles.choice["theme"]) or [None])[0])
             render(st, lyr, offset, typing, spectrum.bands(playing), styles, lib, prompt)
@@ -1149,6 +1296,8 @@ def main():
                 prompt, typing = "play" if data == "/" else "add", ""
             elif data == "n":
                 lib.next()
+            elif data == "+":
+                lib.pick(lib.current)
             elif data in ("u", "p"):
                 lib.open("queue" if data == "u" else "lists")
             elif data == "t":
