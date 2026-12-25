@@ -7,8 +7,8 @@
 Needs: mpv, yt-dlp (to play), playerctl (to follow other players).
 Nicer with: python-pillow (big lyrics), cava (real spectrum).
 """
-import argparse, codecs, colorsys, csv, functools, io, json, math, os, re, select, shutil, signal, socket, subprocess
-import random, sys, tempfile, termios, threading, time, tty, unicodedata
+import argparse, base64, codecs, colorsys, csv, functools, io, json, math, os, re, select, shutil, signal, socket, subprocess
+import random, sys, tempfile, termios, threading, time, tty, unicodedata, zlib
 import urllib.parse, urllib.request
 from types import SimpleNamespace
 
@@ -496,11 +496,137 @@ def mix(x, k=1.0):
     return tuple(int((p + (q - p) * (x - i)) * k) for p, q in zip(THEME[i], THEME[i + 1]))
 
 
+class Video:
+    """Decodes a song's video with ffmpeg, following the music's position."""
+    FPS = 12
+
+    def __init__(self):
+        self.proc, self.spec, self.urls = None, None, {}
+        self.frame, self.at, self.start, self.pos = None, None, 0, 0
+
+    def resolve(self, target):
+        """Find the small video stream behind a page address or search (slow)."""
+        try:
+            out = subprocess.run(
+                ["yt-dlp", "--quiet", "--no-warnings", "--no-playlist", "-J",
+                 "-f", "bv*[height<=360]/b[height<=360]/bv*/b", "--", target],
+                capture_output=True, text=True, timeout=40).stdout
+            info = json.loads(out)
+            info = info["entries"][0] if "entries" in info else info
+            self.urls[target] = info["url"], info.get("http_headers") or {}
+        except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.TimeoutExpired):
+            self.urls[target] = False
+
+    def get(self, target, pos, size, dim):
+        """The frame to show now as (bytes, width, height), or None."""
+        if not target or not shutil.which("ffmpeg") or not shutil.which("yt-dlp"):
+            self.close()
+            return None
+        if target not in self.urls:
+            self.urls[target] = None
+            threading.Thread(target=self.resolve, args=(target,), daemon=True).start()
+        if not self.urls[target]:
+            self.close()
+            return None
+        self.pos = pos
+        now = self.start if self.at is None else self.at
+        jumped = pos < now - 1.5 or (self.at is not None and pos > now + 8
+                                     and self.proc.poll() is None)
+        if (target, size, dim) != self.spec or jumped:
+            self.open(target, pos, size, dim)
+        return (self.frame, *size) if self.frame else None
+
+    def open(self, target, pos, size, dim):
+        keep = self.frame if self.spec == (target, size, dim) else None
+        self.close()
+        url, headers = self.urls[target]
+        self.spec, self.frame, self.start = (target, size, dim), keep, max(0, pos)
+        w, h = size
+        k = dim / 100
+        head = "".join(f"{a}: {b}\r\n" for a, b in headers.items())
+        cmd = ["ffmpeg", "-loglevel", "quiet", "-nostdin"]
+        if head and url.startswith("http"):
+            cmd += ["-headers", head]
+        cmd += ["-ss", f"{self.start:.2f}", "-i", url, "-an", "-vf",
+                f"fps={self.FPS},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+                f"format=rgb24,lutrgb=r=val*{k}:g=val*{k}:b=val*{k}",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        threading.Thread(target=self.read, args=(self.proc, w * h * 3, self.start),
+                         daemon=True).start()
+
+    def read(self, proc, size, start):
+        n = 0
+        while proc is self.proc:
+            data = proc.stdout.read(size)
+            if len(data) < size:
+                break
+            due = start + n / self.FPS
+            while proc is self.proc and due > self.pos + 0.05:  # wait for the music
+                time.sleep(0.02)
+            if proc is self.proc:
+                self.frame, self.at = data, due
+            n += 1
+        proc.stdout.close()
+
+    def close(self):
+        proc, self.proc = self.proc, None
+        if proc:
+            proc.kill()
+            proc.wait()
+        self.spec, self.frame, self.at = None, None, None
+
+
+def video_target(st, mode):
+    """What to show behind this song, or "" for nothing."""
+    if not st or st.get("loading") or mode == "off":
+        return ""
+    if mode == "music video":
+        who = st.get("artist") or ""
+        name = split_song(st.get("query") or "")[0] or f"{who} {clean(st['title'])}".strip()
+        return name if "://" in name else f"ytsearch1:{name} official music video"
+    url = st.get("url") or ""
+    return url if "://" in url else ""
+
+
+class Picture:
+    """Shows frames under the text using kitty's graphics protocol."""
+
+    def __init__(self):
+        self.last, self.id = None, 0
+
+    def draw(self, frame, cols, rows):
+        """Returns the escape codes needed, if any."""
+        if frame is None:
+            return self.clear()
+        data, w, h = frame
+        if (data, cols, rows) == self.last:
+            return ""
+        old, self.id, self.last = self.id, self.id % 2 + 1, (data, cols, rows)
+        payload = base64.standard_b64encode(zlib.compress(data, 1)).decode()
+        parts = [payload[i:i + 4096] for i in range(0, len(payload), 4096)]
+        out = []
+        for i, part in enumerate(parts):
+            keys = (f"a=T,f=24,o=z,s={w},v={h},i={7340 + self.id},c={cols},r={rows},"
+                    "z=-1073741825,C=1,q=2,") if not i else ""
+            out.append(f"\x1b_G{keys}m={int(i < len(parts) - 1)};{part}\x1b\\")
+        if old:
+            out.append(f"\x1b_Ga=d,d=I,i={7340 + old},q=2\x1b\\")
+        return "".join(out)
+
+    def clear(self):
+        if not self.last:
+            return ""
+        self.last = None
+        return "".join(f"\x1b_Ga=d,d=I,i={7340 + n},q=2\x1b\\" for n in (1, 2))
+
+
 class Canvas:
     def __init__(self, cols, rows):
         self.cols, self.rows = cols, rows
         self.cells = [[(" ", None, False)] * cols for _ in range(rows)]
         self.dots = {}
+        self.pixels, self.solid = None, set()  # video behind, cells covering it
 
     def dot(self, x, y, colour):
         cx, cy = x // 2, y // 4
@@ -530,14 +656,25 @@ class Canvas:
             if self.cells[y][x][0] == " ":
                 self.cells[y][x] = (chr(0x2800 + bits), colour, False)
         lines = []
-        for row in self.cells:
+        px = self.pixels
+        for y, row in enumerate(self.cells):
             out, last = [], None
-            for ch, colour, bold in row:
-                if (colour, bold) != last:
-                    last = (colour, bold)
+            for x, (ch, colour, bold) in enumerate(row):
+                back = (24, 24, 34) if (x, y) in self.solid else None
+                if px and not back:
+                    i = (y * 2 * self.cols + x) * 3
+                    top, low = px[i:i + 3], px[i + self.cols * 3:i + self.cols * 3 + 3]
+                    if ch == " ":  # two pixels per empty cell
+                        ch, colour, back = "▀", tuple(top), tuple(low)
+                    else:
+                        back = tuple((a + b) // 2 for a, b in zip(top, low))
+                if (colour, bold, back) != last:
+                    last = (colour, bold, back)
                     out.append(RESET + (BOLD if bold else ""))
                     if colour:
                         out.append("\x1b[38;2;%d;%d;%dm" % colour)
+                    if back:
+                        out.append("\x1b[48;2;%d;%d;%dm" % back)
                 out.append(ch)
             lines.append("".join(out) + RESET + "\x1b[K")
         return "\n".join(lines)
@@ -853,14 +990,17 @@ def load_user_styles():
 
 
 DEFAULTS = {"theme": "cover", "text": "yatra", "bars": "silk",
-            "preload": True, "motes": True, "neighbours": True, "progress": True, "hints": True}
+            "video": "off", "brightness": "40%", "preload": True, "motes": True, "neighbours": True, "progress": True, "hints": True}
 MENU = (("theme", "Theme"), ("text", "Lyric style"), ("bars", "Spectrum"),
+        ("video", "Background video"), ("brightness", "Video brightness"),
         ("preload", "Preload next song"), ("motes", "Drifting motes"), ("neighbours", "Previous / next line"),
         ("progress", "Progress bar"), ("hints", "Key hints"), (None, "Reset to defaults"))
 
 
 def options(key):
-    tables = {"theme": THEMES, "text": TEXT_STYLES, "bars": BAR_STYLES}
+    tables = {"theme": THEMES, "text": TEXT_STYLES, "bars": BAR_STYLES,
+              "video": ("off", "same upload", "music video"),
+              "brightness": ("25%", "40%", "60%")}
     return list(tables[key]) if key in tables else [True, False]
 
 
@@ -1255,6 +1395,7 @@ def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
             c.cells[y][x0 + w] = (" ", None, False)
         for x in range(x0, x0 + w):
             c.dots.pop((x, y), None)
+            c.solid.add((x, y))
         edge = "╭╮" if y == y0 else "╰╯" if y == y0 + h - 1 else "││"
         put(x0, y, edge[0] + ("─" if edge != "││" else " ") * (w - 2) + edge[1], GREY)
     put(x0 + 3, y0, f" {title} ", mix(0.5), True)
@@ -1308,10 +1449,13 @@ def draw_menu(c, styles):
     draw_panel(c, "settings", rows, styles.row, ["↑↓ move   ←→ change   esc close"], swatch=True)
 
 
-def render(st, lyr, offset, typing, bands, styles, lib, prompt):
+def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, picture=None):
     cols, rows = shutil.get_terminal_size()
     c = Canvas(cols, rows)
     use_inks(styles.choice["theme"])
+    if st and styles.choice["video"] != "off":  # lighter greys stay readable over video
+        global GREY, UNLIT
+        GREY, UNLIT = (tuple((a + 2 * b) // 3 for a, b in zip(ink, WHITE)) for ink in (GREY, UNLIT))
     grey, white = GREY, WHITE
     fixed = bool(THEMES.get(styles.choice["theme"]))
     if styles.choice["motes"]:
@@ -1387,7 +1531,18 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt):
     else:
         c.text(rows - 1, f"{prompt} › {typing[-max(1, cols - len(prompt) - 5):]}█", mix(0), True)
 
-    sys.stdout.write("\x1b[?2026h\x1b[H" + c.output() + "\x1b[?2026l")
+    frame, image = None, ""
+    if video:
+        # kitty gets a real image; elsewhere each cell is two coloured pixels
+        size = ((480, max(2, 480 * rows // cols // 2 * 2)) if picture else (cols, rows * 2))
+        mode = styles.choice["video"]
+        frame = video.get(video_target(st, mode), st["pos"] if st and "pos" in st else 0,
+                          size, int(styles.choice["brightness"][:-1]))
+    if picture:
+        image = picture.draw(frame, cols, rows)
+    elif frame and frame[1:] == (cols, rows * 2):
+        c.pixels = frame[0]
+    sys.stdout.write("\x1b[?2026h\x1b[H" + image + "\x1b[H" + c.output() + "\x1b[?2026l")
     sys.stdout.flush()
 
 
@@ -1441,7 +1596,9 @@ def main():
     old = termios.tcgetattr(fd)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
-    spectrum = None
+    spectrum, video = None, Video()
+    kitty = os.environ.get("KITTY_WINDOW_ID") or "kitty" in os.environ.get("TERM", "")
+    picture = Picture() if kitty and not os.environ.get("TMUX") else None  # tmux eats images
     try:
         tty.setcbreak(fd)
         query_theme(fd)
@@ -1493,7 +1650,8 @@ def main():
                 lib.current = " - ".join(filter(None, (st["artist"], clean(st["title"]))))
             playing = bool(st) and not st.get("paused", True)
             covers.update(st.get("art") if st else "", (THEMES.get(styles.choice["theme"]) or [None])[0])
-            render(st, lyr, offset, typing, spectrum.bands(playing), styles, lib, prompt)
+            render(st, lyr, offset, typing, spectrum.bands(playing), styles, lib, prompt,
+                   video, picture)
 
             if not select.select([fd], [], [], 0.03)[0]:
                 continue
@@ -1564,6 +1722,9 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        video.close()
+        if picture:
+            sys.stdout.write(picture.clear())
         loader.close()
         mpv.stop()
         if spectrum:

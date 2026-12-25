@@ -16,6 +16,7 @@ Linux, Python 3.8+, and a truecolor terminal with a Braille-capable font
 | `mpv`, `yt-dlp` | searching and playing songs |
 | `playerctl` | following other players (MPRIS) |
 | `python-pillow` | large lettering and cover colours (optional) |
+| `ffmpeg` | background video (optional) |
 | `cava` | spectrum that reacts to real audio (optional) |
 
 On Arch based systems:
@@ -154,3 +155,11 @@ music videos, live versions and remixes (unless you ask for one). Playlists
 imported from Spotify keep each song's length, shown as `[3:45]`, and the closest
 upload wins. If no synced lyrics fit the length, lahar uses the video's own
 captions when someone has uploaded them.
+
+## Background video
+
+Turn on "Background video" in settings. `same upload` shows the video of what you
+are hearing; plain audio uploads only have a still cover there. `music video`
+searches for the music video instead, which may not line up with the audio.
+kitty shows a full image behind the text; other terminals show coloured cells.
+It uses extra data and CPU.
