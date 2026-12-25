@@ -256,12 +256,14 @@ class Covers:
         except Exception:
             pass  # keep the theme colours
 
-    def update(self, url):
-        """Fade THEME towards the current cover's colours."""
+    def update(self, url, fixed=None):
+        """Fade THEME towards a fixed theme, or else the cover's colours."""
+        if fixed:
+            url = ""
         if url and Image and url not in self.cache:
             self.cache[url] = None
             threading.Thread(target=self.load, args=(url,), daemon=True).start()
-        target = self.cache.get(url) or self.base
+        target = fixed or self.cache.get(url) or self.base
         THEME[:] = [tuple(a + (b - a) * 0.08 for a, b in zip(c, d))
                     for c, d in zip(THEME, target)]
 
@@ -426,7 +428,35 @@ def draw_scene(c, bands):
 # above and below line.mid. A bar style draws the spectrum around row `mid`.
 TEXT_STYLES, BAR_STYLES = {}, {}
 HERE = os.path.dirname(os.path.realpath(__file__))  # works through symlinks
-UNLIT = (125, 128, 150)
+INKS = {"grey": (105, 108, 130), "white": (205, 208, 225), "unlit": (125, 128, 150)}
+GREY, WHITE, UNLIT = INKS.values()
+
+# "cover" follows the album art, "terminal" your terminal's colours.
+# The rest are fixed: three accents, then the greys that go with them.
+THEMES = {"cover": None, "terminal": None}
+
+
+def theme(name, accents, grey=INKS["grey"], white=INKS["white"], unlit=INKS["unlit"]):
+    THEMES.setdefault(name, (accents, grey, white, unlit))
+
+
+theme("lahar", [(242, 106, 27), (255, 241, 208), (15, 157, 148)],
+      (128, 112, 100), (255, 241, 208), (140, 124, 110))
+theme("mocha", [(203, 166, 247), (137, 180, 250), (148, 226, 213)],
+      (108, 112, 134), (205, 214, 244), (127, 132, 156))
+theme("gruvbox", [(251, 73, 52), (250, 189, 47), (184, 187, 38)],
+      (146, 131, 116), (235, 219, 178), (124, 111, 100))
+theme("nord", [(180, 142, 173), (129, 161, 193), (143, 188, 187)],
+      (97, 110, 136), (216, 222, 233), (118, 130, 154))
+theme("tokyo", [(247, 118, 142), (187, 154, 247), (125, 207, 255)],
+      (86, 95, 137), (192, 202, 245), (110, 118, 160))
+theme("mono", [(150, 150, 150), (240, 240, 240), (180, 180, 180)],
+      (110, 110, 110), (215, 215, 215), (110, 110, 110))
+
+
+def use_inks(name):
+    global GREY, WHITE, UNLIT
+    GREY, WHITE, UNLIT = THEMES[name][1:] if THEMES.get(name) else INKS.values()
 
 
 def text_style(name):
@@ -478,7 +508,7 @@ def yatra_text(c, line):
     return big_style(c, line, face=yatra_face(line.text))
 
 
-def wordmark(c, mid):
+def wordmark(c, mid, fixed=False):
     """"lahar" lettered as in the logo. False if it can't be drawn."""
     face = yatra_face("lahar")
     big = face and big_text("lahar", min(c.cols * 2 - 8, 150), 60, face, (48, 19, -4))
@@ -489,7 +519,8 @@ def wordmark(c, mid):
     for key in [k for k in c.dots if abs(k[1] - mid) <= bh // 8 + 1]:
         del c.dots[key]
     # teal and marigold shadows under cream, like the logo
-    for off, colour in ((4, (15, 157, 148)), (2, (242, 106, 27)), (0, (255, 241, 208))):
+    colours = (mix(1), mix(0), WHITE) if fixed else ((15, 157, 148), (242, 106, 27), (255, 241, 208))
+    for off, colour in zip((4, 2, 0), colours):
         for x, y, _ in dots:
             c.dot(x + x0 + off, y + y0 + off, colour)
     return True
@@ -607,30 +638,68 @@ def load_user_styles():
         return f"styles.py: {e}"
 
 
+DEFAULTS = {"theme": "cover", "text": "yatra", "bars": "silk",
+            "motes": True, "neighbours": True, "progress": True, "hints": True}
+MENU = (("theme", "Theme"), ("text", "Lyric style"), ("bars", "Spectrum"),
+        ("motes", "Drifting motes"), ("neighbours", "Previous / next line"),
+        ("progress", "Progress bar"), ("hints", "Key hints"), (None, "Reset to defaults"))
+
+
+def options(key):
+    tables = {"theme": THEMES, "text": TEXT_STYLES, "bars": BAR_STYLES}
+    return list(tables[key]) if key in tables else [True, False]
+
+
 class Styles:
-    def __init__(self, text=None, bars=None, error=""):
+    def __init__(self, text=None, bars=None, error="", theme=None):
         self.path = os.path.join(HERE, "state.json")
-        self.choice, self.error = {"text": "yatra", "bars": "silk"}, error
+        self.choice, self.error = dict(DEFAULTS), error
+        self.row = None  # selected menu row, None while the menu is closed
         try:
             with open(self.path) as f:
-                self.choice.update(json.load(f))
-        except (OSError, ValueError, TypeError):
+                saved = json.load(f)
+            # ignore unknown keys and values, e.g. a style you have since removed
+            self.choice.update({k: v for k, v in saved.items()
+                                if k in DEFAULTS and v in options(k)})
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
-        if text:
-            self.choice["text"] = text
-        if bars:
-            self.choice["bars"] = bars
+        for key, value in (("text", text), ("bars", bars), ("theme", theme)):
+            if value:
+                self.choice[key] = value
 
-    def cycle(self, kind, table):
-        names = list(table)
-        cur = self.choice[kind]
-        self.choice[kind] = names[(names.index(cur) + 1) % len(names) if cur in names else 0]
-        self.error = ""
+    def save(self):
         try:
             with open(self.path, "w") as f:
                 json.dump(self.choice, f)
-        except OSError:
-            pass
+        except OSError as e:
+            self.error = f"couldn't save settings: {e}"
+
+    def cycle(self, key, step=1):
+        names = options(key)
+        cur = self.choice[key]
+        self.choice[key] = names[(names.index(cur) + step) % len(names) if cur in names else 0]
+        self.error = ""
+        self.save()
+
+    def reset(self):
+        self.choice, self.error = dict(DEFAULTS), ""
+        self.save()
+
+    def key(self, k):
+        """Handle one key press while the menu is open."""
+        name = MENU[self.row][0]
+        if k in (",", "q", "\x1b"):
+            self.row = None
+        elif k in ("\x1b[A", "k"):
+            self.row = (self.row - 1) % len(MENU)
+        elif k in ("\x1b[B", "j"):
+            self.row = (self.row + 1) % len(MENU)
+        elif name and k in ("\x1b[C", "l", "\r", "\n", " "):
+            self.cycle(name)
+        elif name and k in ("\x1b[D", "h"):
+            self.cycle(name, -1)
+        elif not name and k in ("\r", "\n", " "):
+            self.reset()
 
     def draw(self, kind, table, default, *args):
         """Run the chosen style; a broken one falls back instead of crashing."""
@@ -641,17 +710,55 @@ class Styles:
             return table[default](*args)
 
 
+def draw_menu(c, styles):
+    w = min(46, c.cols)
+    shown = max(1, min(len(MENU), c.rows - 6))
+    first = max(0, min(styles.row - shown // 2, len(MENU) - shown))
+    h = shown + 6
+    x0, y0 = (c.cols - w) // 2, max(0, (c.rows - h) // 2)
+
+    def put(x, y, s, colour, bold=False):
+        for n, ch in enumerate(s[:w - (x - x0)]):
+            if 0 <= x + n < c.cols and 0 <= y < c.rows:
+                c.cells[y][x + n] = (ch, colour, bold)
+
+    for y in range(y0, min(c.rows, y0 + h)):
+        for x in range(x0, x0 + w):
+            c.dots.pop((x, y), None)
+        edge = "╭╮" if y == y0 else "╰╯" if y == y0 + h - 1 else "││"
+        fill = "─" if edge != "││" else " "
+        put(x0, y, edge[0] + fill * (w - 2) + edge[1], GREY)
+    put(x0 + 3, y0, " settings ", mix(0.5), True)
+    for n in range(shown):
+        i = first + n
+        key, label = MENU[i]
+        on, y = i == styles.row, y0 + 2 + n
+        put(x0 + 2, y, ("› " if on else "  ") + label, mix(0) if on else WHITE, on)
+        if key:
+            v = styles.choice[key]
+            v = ("on" if v else "off") if isinstance(v, bool) else v[:14]
+            v = f"‹ {v} ›" if on else f"{v}  "
+            put(x0 + w - 3 - width(v), y, v, mix(1) if on else GREY, on)
+    # swatch of the colours in use
+    for n in range(w - 8):
+        put(x0 + 4 + n, y0 + shown + 3, "━", mix(n / (w - 9)))
+    put(x0 + 3, y0 + shown + 4, "↑↓ move   ←→ change   esc close", GREY)
+
+
 def render(st, lyr, offset, typing, bands, styles):
     cols, rows = shutil.get_terminal_size()
     c = Canvas(cols, rows)
-    grey, white = (105, 108, 130), (205, 208, 225)
-    draw_scene(c, bands)
+    use_inks(styles.choice["theme"])
+    grey, white = GREY, WHITE
+    fixed = bool(THEMES.get(styles.choice["theme"]))
+    if styles.choice["motes"]:
+        draw_scene(c, bands)
     styles.draw("bars", BAR_STYLES, "silk", c, bands, rows - 7)
     top_h = rows - 13  # lyric area between header and spectrum
     mid = 3 + top_h // 2
 
     if not st:
-        below = mid + 9 if wordmark(c, mid - 1) else mid
+        below = mid + 9 if wordmark(c, mid - 1, fixed) else mid
         c.text(below, "nothing playing, press / to pick a song", grey)
     else:
         title = clean(st["title"])
@@ -659,7 +766,7 @@ def render(st, lyr, offset, typing, bands, styles):
             title = f"{st['artist']} · {title}"
         c.text(1, "♪  " + wrap(title, cols - 8)[0], mix(0.5), True)
         if st.get("loading"):
-            below = mid + 9 if wordmark(c, mid - 1) else mid
+            below = mid + 9 if wordmark(c, mid - 1, fixed) else mid
             c.text(below, "loading" + "." * (int(time.time() * 3) % 4), grey)
         elif lyr is None:
             c.text(mid, "fetching lyrics...", grey)
@@ -682,10 +789,10 @@ def render(st, lyr, offset, typing, bands, styles):
             line = SimpleNamespace(text=now, frac=frac, age=max(0, age), mid=mid, height=top_h)
             half = styles.draw("text", TEXT_STYLES, "yatra", c, line) or 1
             for y, j, colour in ((mid - half - 1, i - 1, grey), (mid + half + 1, i + 1, white)):
-                if 0 <= j < len(lines) and 3 <= y < rows - 9:
+                if styles.choice["neighbours"] and 0 <= j < len(lines) and 3 <= y < rows - 9:
                     c.text(y, wrap(lines[j][1], cols - 6)[0], colour)
 
-        if not st.get("loading"):
+        if not st.get("loading") and styles.choice["progress"]:
             bar_w = max(10, min(cols - 16, 60))
             done = int(bar_w * min(1, st["pos"] / st["dur"])) if st["dur"] else 0
             left, right = fmt(st["pos"]), fmt(st["dur"])
@@ -701,9 +808,13 @@ def render(st, lyr, offset, typing, bands, styles):
 
     if styles.error:
         c.text(0, styles.error[:cols], (240, 130, 130))
+    if styles.row is not None:
+        draw_menu(c, styles)
     if typing is None:
-        c.text(rows - 1, f"/ search  space pause  [ ] sync  t:{styles.choice['text']}  "
-                         f"b:{styles.choice['bars']}  q quit", grey)
+        if styles.choice["hints"]:
+            hint = (f"/ search  space pause  [ ] sync  t:{styles.choice['text']}  "
+                    f"b:{styles.choice['bars']}  , settings  q quit")
+            c.text(rows - 1, hint if width(hint) <= cols else "/ search  , settings  q quit", grey)
     else:
         c.text(rows - 1, f"play › {typing[-(cols - 10):]}█", mix(0), True)
 
@@ -716,6 +827,7 @@ def main():
     parser = argparse.ArgumentParser(prog="lahar", description="synced lyrics in the terminal")
     parser.add_argument("-t", "--text", choices=TEXT_STYLES, help="text style")
     parser.add_argument("-b", "--bars", choices=BAR_STYLES, help="bar style")
+    parser.add_argument("--theme", choices=THEMES, help="colour theme")
     parser.add_argument("song", nargs="*", help="song to search for and play")
     opts = parser.parse_args()
     if not sys.stdin.isatty():
@@ -746,7 +858,7 @@ def main():
         query_theme(fd)
         spectrum = Spectrum()
         covers = Covers()
-        styles = Styles(opts.text, opts.bars, style_error)
+        styles = Styles(opts.text, opts.bars, style_error, opts.theme)
         sys.stdout.write("\x1b[?1049h\x1b[?25l")
         while True:
             st = mpv.state() if mpv.alive() else mpris.state()
@@ -762,7 +874,7 @@ def main():
                         key, artist, st["title"], st["dur"], st["query"])).start()
                 lyr = cache[key]
             playing = bool(st) and not st.get("paused", True)
-            covers.update(st.get("art") if st else "")
+            covers.update(st.get("art") if st else "", (THEMES.get(styles.choice["theme"]) or [None])[0])
             render(st, lyr, offset, typing, spectrum.bands(playing), styles)
 
             if not select.select([fd], [], [], 0.03)[0]:
@@ -785,6 +897,13 @@ def main():
                         typing = typing[:-1]
                     elif ch.isprintable():
                         typing += ch
+            elif styles.row is not None:
+                for k in re.findall(r"\x1b\[[A-D]|.", data, re.S):
+                    if styles.row is None:
+                        break
+                    styles.key(k)
+            elif data == ",":
+                styles.row = 0
             elif data == "q":
                 break
             elif data == "/":
