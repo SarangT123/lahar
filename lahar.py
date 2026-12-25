@@ -271,7 +271,7 @@ class Mpv:
         self.url, self.title = url or "", title
         extra = [f"--force-media-title={title}"] if title else []
         self.proc = subprocess.Popen(
-            ["mpv", "--no-video", "--no-terminal", f"--input-ipc-server={self.sock}", *extra, target],
+            ["mpv", "--no-video", "--ytdl-format=bestaudio/best", "--no-terminal", f"--input-ipc-server={self.sock}", *extra, target],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def tick(self):
