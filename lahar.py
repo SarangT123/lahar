@@ -71,17 +71,79 @@ def find_lyrics(artist, title, duration, query=""):
     return [], False, "couldn't reach lrclib" if failed else "no lyrics found"
 
 
+class Preloader:
+    """Downloads the next queued song ahead of time, to a temporary folder."""
+
+    def __init__(self):
+        self.query, self.proc, self.dir = None, None, None
+
+    def want(self, query):
+        """Keep the download in step with the song that is next in the queue."""
+        if query == self.query:
+            return  # already fetching it, or it failed and will just stream
+        self.close()
+        self.query = query
+        if not query or os.path.exists(query) or not shutil.which("yt-dlp"):
+            return
+        self.dir = tempfile.mkdtemp(prefix="lahar-")
+        target = query if "://" in query else f"ytsearch1:{query}"
+        with open(os.path.join(self.dir, "info.json"), "w") as out:
+            self.proc = subprocess.Popen(
+                ["yt-dlp", "--quiet", "--no-warnings", "--no-playlist", "-f", "bestaudio/best",
+                 "-o", os.path.join(self.dir, "audio.%(ext)s"), "--no-simulate", "--print",
+                 "after_move:%(.{filepath,title,duration,webpage_url})j", "--", target],
+                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
+                start_new_session=True)  # so ffmpeg children can be stopped too
+
+    def ready(self):
+        """Details of the finished download, or None."""
+        if not self.proc or self.proc.poll() != 0:
+            return None
+        try:
+            with open(os.path.join(self.dir, "info.json")) as f:
+                info = json.loads(f.readline())
+            if os.path.isfile(info["filepath"]):
+                return dict(info, dir=self.dir)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def take(self, query):
+        """Hand a finished download to the player, which then deletes it."""
+        info = self.ready() if query == self.query else None
+        if info:
+            self.query, self.proc, self.dir = None, None, None
+        return info
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            self.proc.wait()
+        if self.dir:
+            shutil.rmtree(self.dir, ignore_errors=True)
+        self.query, self.proc, self.dir = None, None, None
+
+
 class Mpv:
     def __init__(self):
-        self.proc, self.query = None, ""
+        self.proc, self.query, self.info = None, "", None
         self.sock = os.path.join(tempfile.gettempdir(), f"lahar-{os.getpid()}.sock")
 
-    def play(self, query):
+    def play(self, query, info=None):
+        """info is a finished preload of this query, if there is one."""
         self.stop()
-        self.query = query
-        target = query if "://" in query or os.path.exists(query) else f"ytdl://ytsearch1:{query}"
+        self.query, self.info = query, info
+        extra = []
+        if info:
+            target = info["filepath"]
+            extra = [f"--force-media-title={info.get('title') or query}"]
+        else:
+            target = query if "://" in query or os.path.exists(query) else f"ytdl://ytsearch1:{query}"
         self.proc = subprocess.Popen(
-            ["mpv", "--no-video", "--no-terminal", f"--input-ipc-server={self.sock}", target],
+            ["mpv", "--no-video", "--no-terminal", f"--input-ipc-server={self.sock}", *extra, target],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def alive(self):
@@ -115,7 +177,8 @@ class Mpv:
             "dur": self.cmd("get_property", "duration") or 0,
             "paused": bool(self.cmd("get_property", "pause")),
             "query": self.query, "source": "mpv",
-            "art": youtube_thumb(meta.get("purl"), self.cmd("get_property", "path")),
+            "art": youtube_thumb((self.info or {}).get("webpage_url"), meta.get("purl"),
+                                 self.cmd("get_property", "path")),
         }
 
     def stop(self):
@@ -123,6 +186,9 @@ class Mpv:
             self.proc.terminate()
             self.proc.wait()
         self.proc = None
+        if self.info:
+            shutil.rmtree(self.info["dir"], ignore_errors=True)
+            self.info = None
         if os.path.exists(self.sock):
             os.unlink(self.sock)
 
@@ -256,13 +322,17 @@ class Covers:
         except Exception:
             pass  # keep the theme colours
 
+    def fetch(self, url):
+        """Start loading a cover's colours, once."""
+        if url and Image and url not in self.cache:
+            self.cache[url] = None
+            threading.Thread(target=self.load, args=(url,), daemon=True).start()
+
     def update(self, url, fixed=None):
         """Fade THEME towards a fixed theme, or else the cover's colours."""
         if fixed:
             url = ""
-        if url and Image and url not in self.cache:
-            self.cache[url] = None
-            threading.Thread(target=self.load, args=(url,), daemon=True).start()
+        self.fetch(url)
         target = fixed or self.cache.get(url) or self.base
         THEME[:] = [tuple(a + (b - a) * 0.08 for a, b in zip(c, d))
                     for c, d in zip(THEME, target)]
@@ -639,9 +709,9 @@ def load_user_styles():
 
 
 DEFAULTS = {"theme": "cover", "text": "yatra", "bars": "silk",
-            "motes": True, "neighbours": True, "progress": True, "hints": True}
+            "preload": True, "motes": True, "neighbours": True, "progress": True, "hints": True}
 MENU = (("theme", "Theme"), ("text", "Lyric style"), ("bars", "Spectrum"),
-        ("motes", "Drifting motes"), ("neighbours", "Previous / next line"),
+        ("preload", "Preload next song"), ("motes", "Drifting motes"), ("neighbours", "Previous / next line"),
         ("progress", "Progress bar"), ("hints", "Key hints"), (None, "Reset to defaults"))
 
 
@@ -1196,9 +1266,11 @@ def main():
     prompt = "play"
     decoder = codecs.getincrementaldecoder("utf-8")("ignore")
 
+    loader = Preloader()
+
     def play(q):
         if shutil.which("mpv") and shutil.which("yt-dlp"):
-            mpv.play(q)
+            mpv.play(q, loader.take(q))
             return True
         return False
 
@@ -1235,6 +1307,19 @@ def main():
                 if lib.queue:
                     lib.next()
             st = mpv.state() if mpv.alive() else mpris.state()
+            # once this song is going, get the next one ready
+            if not styles.choice["preload"]:
+                loader.close()
+            elif not (mpv.alive() and st.get("loading")):
+                loader.want(lib.queue[0] if lib.queue else None)
+            upcoming = loader.ready()
+            if upcoming:  # its lyrics and cover can be fetched early too
+                title = upcoming.get("title") or loader.query
+                if ("", title) not in cache:
+                    cache["", title] = None
+                    threading.Thread(target=fetch, daemon=True, args=(
+                        ("", title), "", title, upcoming.get("duration") or 0, loader.query)).start()
+                covers.fetch(youtube_thumb(upcoming.get("webpage_url")))
             lyr = None
             if st and not st.get("loading"):
                 key = (st["artist"], st["title"])
@@ -1327,6 +1412,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        loader.close()
         mpv.stop()
         if spectrum:
             spectrum.close()

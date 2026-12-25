@@ -129,7 +129,9 @@ the album art, `terminal` uses your terminal's colours, and `lahar`, `mocha`,
 
 ## Queue and playlists
 
-Queued songs play one after another. The queue is not kept after you quit;
+Queued songs play one after another. While one plays, the next is downloaded to a
+temporary folder along with its lyrics, then deleted after use. Turn off
+"Preload next song" in settings to save data. The queue is not kept after you quit;
 press `w` in the queue view to save it as a playlist.
 
 A playlist is a text file in `playlists/` with one `Artist - Title` per line.
