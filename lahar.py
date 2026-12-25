@@ -1,0 +1,827 @@
+#!/usr/bin/env python3
+"""lahar: synced lyrics in the terminal.
+
+    lahar                  follow whatever is playing (MPRIS)
+    lahar song name here search, play it, show lyrics
+
+Needs: mpv, yt-dlp (to play), playerctl (to follow other players).
+Nicer with: python-pillow (big lyrics), cava (real spectrum).
+"""
+import argparse, codecs, colorsys, functools, io, json, math, os, re, select, shutil, signal, socket, subprocess
+import sys, tempfile, termios, threading, time, tty, unicodedata
+import urllib.parse, urllib.request
+from types import SimpleNamespace
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # still works, just without big lyrics
+    Image = ImageDraw = ImageFont = None
+
+RESET, BOLD = "\x1b[0m", "\x1b[1m"
+STAMP = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
+
+
+def parse_lrc(text):
+    out = []
+    for line in text.splitlines():
+        stamps = STAMP.findall(line)
+        words = STAMP.sub("", line).strip()
+        out += [(int(m) * 60 + float(s), words) for m, s in stamps]
+    return sorted(out, key=lambda x: x[0])
+
+
+def clean(title):
+    title = re.sub(r"[\(\[][^\)\]]*(official|video|audio|lyric|visuali[sz]er|remaster|4k|hd)[^\)\]]*[\)\]]",
+                   "", title, flags=re.I)
+    title = re.split(r"\s[|｜]\s", title)[0]
+    return re.sub(r"\s+(ft|feat)\.?\s.*$", "", title, flags=re.I).strip()
+
+
+def api(params):
+    url = "https://lrclib.net/api/search?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "lahar/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+def find_lyrics(artist, title, duration, query=""):
+    """Returns (lines, synced, note)."""
+    tries = []
+    if artist:
+        tries.append({"track_name": clean(title), "artist_name": artist})
+    tries.append({"q": clean(f"{artist} {title}".strip())})
+    if query:
+        tries.append({"q": query})
+    plain, failed = None, False
+    for params in tries:
+        try:
+            hits = api(params)
+        except Exception:
+            failed = True
+            continue
+        synced = [h for h in hits if h.get("syncedLyrics")]
+        if synced:
+            gap = lambda h: abs((h.get("duration") or 0) - duration) if duration else 0
+            best = min(synced, key=gap)
+            note = "timing may drift, nudge with [ ]" if gap(best) > 5 else ""
+            return parse_lrc(best["syncedLyrics"]), True, note
+        plain = plain or next((h["plainLyrics"] for h in hits if h.get("plainLyrics")), None)
+    if plain:
+        return [(0, l) for l in plain.splitlines()], False, "unsynced, scrolling by estimate"
+    return [], False, "couldn't reach lrclib" if failed else "no lyrics found"
+
+
+class Mpv:
+    def __init__(self):
+        self.proc, self.query = None, ""
+        self.sock = os.path.join(tempfile.gettempdir(), f"lahar-{os.getpid()}.sock")
+
+    def play(self, query):
+        self.stop()
+        self.query = query
+        target = query if "://" in query or os.path.exists(query) else f"ytdl://ytsearch1:{query}"
+        self.proc = subprocess.Popen(
+            ["mpv", "--no-video", "--no-terminal", f"--input-ipc-server={self.sock}", target],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def cmd(self, *args):
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(0.2)
+                s.connect(self.sock)
+                s.sendall((json.dumps({"command": args, "request_id": 1}) + "\n").encode())
+                with s.makefile() as f:
+                    for line in f:
+                        msg = json.loads(line)
+                        if msg.get("request_id") == 1:
+                            return msg.get("data")
+        except (OSError, ValueError):
+            return None
+
+    def state(self):
+        pos = self.cmd("get_property", "time-pos")
+        if pos is None:
+            return {"loading": True, "title": self.query}
+        meta = self.cmd("get_property", "metadata") or {}
+        meta = {k.lower(): v for k, v in meta.items()}
+        return {
+            "title": self.cmd("get_property", "media-title") or self.query,
+            "artist": "",  # YouTube 'artist' is often the uploader
+            "uploader": meta.get("uploader", ""),
+            "pos": pos,
+            "dur": self.cmd("get_property", "duration") or 0,
+            "paused": bool(self.cmd("get_property", "pause")),
+            "query": self.query, "source": "mpv",
+            "art": youtube_thumb(meta.get("purl"), self.cmd("get_property", "path")),
+        }
+
+    def stop(self):
+        if self.alive():
+            self.proc.terminate()
+            self.proc.wait()
+        self.proc = None
+        if os.path.exists(self.sock):
+            os.unlink(self.sock)
+
+
+class Mpris:
+    FMT = "\x1f".join("{{%s}}" % k for k in
+                      ("playerName", "status", "artist", "title", "position", "mpris:length",
+                       "mpris:artUrl", "xesam:url"))
+
+    def __init__(self):
+        self.cache, self.stamp = None, 0
+
+    def state(self):
+        now = time.monotonic()
+        if now - self.stamp > 0.5:
+            self.stamp, self.cache = now, self.poll()
+        if not self.cache:
+            return None
+        s = dict(self.cache)
+        if not s["paused"]:
+            s["pos"] += now - self.stamp
+        return s
+
+    def poll(self):
+        try:
+            out = subprocess.run(["playerctl", "--all-players", "metadata", "--format", self.FMT],
+                                 capture_output=True, text=True, timeout=1).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        rows = [r.split("\x1f") for r in out.splitlines()]
+        rows = [r for r in rows if len(r) == 8 and r[3]]
+        rows.sort(key=lambda r: r[1] != "Playing")
+        if not rows:
+            return None
+        name, status, artist, title, pos, length, art, url = rows[0]
+        return {"source": name, "artist": artist, "title": title, "query": "",
+                "paused": status != "Playing", "art": art or youtube_thumb(url),
+                "pos": float(pos or 0) / 1e6, "dur": float(length or 0) / 1e6}
+
+
+def cw(ch):
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+def width(s):
+    return sum(map(cw, s))
+
+
+def wrap(text, cols):
+    lines, cur = [], ""
+    for word in text.split():
+        trial = f"{cur} {word}".strip()
+        if width(trial) <= cols:
+            cur = trial
+            continue
+        if cur:
+            lines.append(cur)
+        cur = word
+        while width(cur) > cols:
+            cut = len(cur)
+            while width(cur[:cut]) > cols:
+                cut -= 1
+            lines.append(cur[:cut])
+            cur = cur[cut:]
+    return lines + [cur] if cur else lines or ["♪"]
+
+
+def centre(text, cols, style=""):
+    return " " * max(0, (cols - width(text)) // 2) + style + text + RESET
+
+
+def fmt(t):
+    return f"{int(t) // 60}:{int(t) % 60:02d}"
+
+
+DOTS = ((1, 8), (2, 16), (4, 32), (64, 128))
+THEME = [(203, 166, 247), (137, 180, 250), (148, 226, 213)]  # fallback
+
+
+def query_theme(fd):
+    """Ask the terminal for its magenta/blue/cyan, so we match the rice."""
+    sys.stdout.write("".join(f"\x1b]4;{n};?\x07" for n in (5, 4, 6)))
+    sys.stdout.flush()
+    buf, end = "", time.monotonic() + 0.3
+    while time.monotonic() < end and buf.count("rgb:") < 3:
+        if select.select([fd], [], [], 0.05)[0]:
+            buf += os.read(fd, 1024).decode(errors="ignore")
+    found = re.findall(r"rgb:(\w+)/(\w+)/(\w+)", buf)
+    if len(found) == 3:
+        THEME[:] = [tuple(int(v[:2], 16) for v in c) for c in found]
+
+
+def palette_from(img):
+    """Three readable accent colours from a cover, or None."""
+    small = img.convert("RGB").resize((64, 64)).quantize(12).convert("RGB")
+    found = []
+    for n, rgb in small.getcolors(4096):
+        h, sat, val = colorsys.rgb_to_hsv(*(v / 255 for v in rgb))
+        if val > 0.18:  # skip black bars and shadows
+            found.append((n ** 0.5 * (0.08 + sat) * val, h, sat, val))
+    if not found:
+        return None
+    found.sort(reverse=True)
+    picks = []
+    for _, h, sat, val in found:
+        apart = all(min(abs(h - p[0]), 1 - abs(h - p[0])) > 0.04 for p in picks)
+        if not picks or (apart and sat > 0.2):
+            picks.append((h, sat))
+        if len(picks) == 3:
+            break
+    out = []
+    for i in range(3):
+        h, sat = picks[i % len(picks)]
+        # one-colour covers still get a gradient, by stepping the saturation
+        sat = 0 if sat < 0.12 else max(0.3, min(0.7, sat)) - 0.12 * (i // len(picks))
+        out.append(tuple(int(v * 255) for v in colorsys.hsv_to_rgb(h, max(0, sat), 0.97)))
+    return out
+
+
+class Covers:
+    def __init__(self):
+        self.base, self.cache = list(THEME), {}
+
+    def load(self, url):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "lahar/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as r:  # also handles file://
+                self.cache[url] = palette_from(Image.open(io.BytesIO(r.read())))
+        except Exception:
+            pass  # keep the theme colours
+
+    def update(self, url):
+        """Fade THEME towards the current cover's colours."""
+        if url and Image and url not in self.cache:
+            self.cache[url] = None
+            threading.Thread(target=self.load, args=(url,), daemon=True).start()
+        target = self.cache.get(url) or self.base
+        THEME[:] = [tuple(a + (b - a) * 0.08 for a, b in zip(c, d))
+                    for c, d in zip(THEME, target)]
+
+
+def youtube_thumb(*urls):
+    for u in urls:
+        m = re.search(r"(?:v=|youtu\.be/|/shorts/)([\w-]{11})", u or "")
+        if m:
+            return f"https://i.ytimg.com/vi/{m[1]}/hqdefault.jpg"
+    return ""
+
+
+def mix(x, k=1.0):
+    x = max(0, min(1, x)) * (len(THEME) - 1)
+    i = min(int(x), len(THEME) - 2)
+    return tuple(int((p + (q - p) * (x - i)) * k) for p, q in zip(THEME[i], THEME[i + 1]))
+
+
+class Canvas:
+    def __init__(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        self.cells = [[(" ", None, False)] * cols for _ in range(rows)]
+        self.dots = {}
+
+    def dot(self, x, y, colour):
+        cx, cy = x // 2, y // 4
+        if 0 <= cx < self.cols and 0 <= cy < self.rows:
+            bits, _ = self.dots.get((cx, cy), (0, None))
+            self.dots[cx, cy] = (bits | DOTS[y % 4][x % 2], colour)
+
+    def text(self, y, s, colour, bold=False):
+        x = max(0, (self.cols - width(s)) // 2)
+        if not 0 <= y < self.rows:
+            return
+        for ch in s:
+            n = cw(ch)
+            if n == 0 and x:
+                c, col, bo = self.cells[y][x - 1]
+                self.cells[y][x - 1] = (c + ch, col, bo)
+                continue
+            if x + n > self.cols:
+                break
+            self.cells[y][x] = (ch, colour, bold)
+            if n == 2:
+                self.cells[y][x + 1] = ("", colour, bold)
+            x += n
+
+    def output(self):
+        for (x, y), (bits, colour) in self.dots.items():
+            if self.cells[y][x][0] == " ":
+                self.cells[y][x] = (chr(0x2800 + bits), colour, False)
+        lines = []
+        for row in self.cells:
+            out, last = [], None
+            for ch, colour, bold in row:
+                if (colour, bold) != last:
+                    last = (colour, bold)
+                    out.append(RESET + (BOLD if bold else ""))
+                    if colour:
+                        out.append("\x1b[38;2;%d;%d;%dm" % colour)
+                out.append(ch)
+            lines.append("".join(out) + RESET + "\x1b[K")
+        return "\n".join(lines)
+
+
+@functools.lru_cache(maxsize=64)
+def font_file(char):
+    try:
+        return subprocess.run(
+            ["fc-match", "-f", "%{file}", f"sans:bold:italic:charset={ord(char):x}"],
+            capture_output=True, text=True, timeout=1).stdout or None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+@functools.lru_cache(maxsize=64)
+def big_text(text, max_w, max_h, face=None, sizes=(30, 15, -2)):
+    """Lay out text as lit dots. Returns (dots, width, height) or None."""
+    if not ImageFont:
+        return None
+    path = face or font_file(next((c for c in text if ord(c) > 127), "a"))
+    if not path:
+        return None
+    for size in range(*sizes):
+        font = ImageFont.truetype(path, size)
+        lines, cur = [], ""
+        for word in text.split():
+            trial = f"{cur} {word}".strip()
+            if cur and font.getlength(trial) > max_w:
+                lines.append(cur)
+                cur = word
+            else:
+                cur = trial
+        lines.append(cur)
+        step = int(size * 1.2)
+        h = step * len(lines)
+        if h <= max_h and all(font.getlength(l) <= max_w for l in lines):
+            img = Image.new("L", (max_w, h))
+            draw = ImageDraw.Draw(img)
+            for n, line in enumerate(lines):
+                draw.text((max_w / 2, n * step + step / 2), line, 255, font=font, anchor="mm")
+            px = img.load()
+            # order: line by line, left to right, so the sweep reads naturally
+            dots = [(x, y, (y // step + x / max_w) / len(lines))
+                    for y in range(h) for x in range(max_w) if px[x, y] > 110]
+            return dots, max_w, h
+    return None
+
+
+class Spectrum:
+    """Real bands from cava if installed, otherwise a gentle idle wave."""
+    N = 32
+
+    def __init__(self):
+        self.raw, self.smooth, self.proc = None, [0.0] * self.N, None
+        if not shutil.which("cava"):
+            return
+        with tempfile.NamedTemporaryFile("w", suffix=".cava", delete=False) as f:
+            f.write(f"[general]\nbars={self.N}\nframerate=30\n[output]\nmethod=raw\n"
+                    "raw_target=/dev/stdout\ndata_format=ascii\nascii_max_range=100\n"
+                    "channels=mono\n")
+        self.config = f.name
+        self.proc = subprocess.Popen(["cava", "-p", f.name], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.proc.stdout:
+            vals = [int(v) / 100 for v in line.split(";") if v.strip()]
+            if len(vals) == self.N:
+                self.raw = vals
+
+    def bands(self, playing):
+        t = time.monotonic()
+        target = self.raw
+        if target is None or self.proc.poll() is not None:
+            target = [(0.25 + 0.2 * math.sin(t * 2.3 + i * 0.45) * math.sin(t * 1.1 - i * 0.2))
+                      if playing else 0.04 for i in range(self.N)]
+        self.smooth = [s + (v - s) * 0.35 for s, v in zip(self.smooth, target)]
+        return self.smooth
+
+    def close(self):
+        if self.proc:
+            self.proc.terminate()
+            os.unlink(self.config)
+
+
+def draw_scene(c, bands):
+    t = time.monotonic()
+    w, h = c.cols * 2, c.rows * 4
+    energy = sum(bands) / len(bands)
+    # drifting motes
+    for i in range(c.cols * c.rows // 45):
+        x = (i * 73.7 + t * (1 + i % 4) + 6 * math.sin(t * 0.4 + i)) % w
+        y = (i * 41.3 - t * (1.5 + i % 3) * (1 + energy)) % h
+        c.dot(int(x), int(y), mix(x / w, 0.45))
+
+
+# ---- styles -------------------------------------------------------------
+# Put your own in styles.py beside this script.
+# A text style draws the current line and returns how many rows it used
+# above and below line.mid. A bar style draws the spectrum around row `mid`.
+TEXT_STYLES, BAR_STYLES = {}, {}
+HERE = os.path.dirname(os.path.realpath(__file__))  # works through symlinks
+UNLIT = (125, 128, 150)
+
+
+def text_style(name):
+    return lambda fn: TEXT_STYLES.setdefault(name, fn) and fn
+
+
+def bar_style(name):
+    return lambda fn: BAR_STYLES.setdefault(name, fn) and fn
+
+
+@text_style("plain")
+def plain_text(c, line):
+    parts = wrap(line.text, c.cols - 6)
+    for n, part in enumerate(parts):
+        c.text(line.mid - len(parts) // 2 + n, part, mix(0.3), True)
+    return len(parts) // 2 + 1
+
+
+def big_style(c, line, move=lambda x, y: y, paint=None, face=None):
+    big = big_text(line.text, c.cols * 2 - 8, max(0, line.height - 4) * 4, face)
+    if not big:  # no Pillow, or the window is too small
+        return plain_text(c, line)
+    dots, bw, bh = big
+    half = bh // 8 + 1
+    rise = int(8 * (1 - min(1, line.age / 0.25)) ** 2)  # new lines slide up
+    y0 = line.mid * 4 - bh // 2 + rise
+    for key in [k for k in c.dots if line.mid - half <= k[1] <= line.mid + half]:
+        del c.dots[key]  # clear motes behind the lyric
+    if paint:
+        dots = paint(dots, line.frac)
+    for x, y, order in dots:
+        c.dot(x + 4, move(x, y + y0), mix(x / bw) if order <= line.frac else UNLIT)
+    return half
+
+
+text_style("big")(big_style)
+
+
+def yatra_face(text):
+    """The logo's typeface, if it has the glyphs for this line."""
+    path = os.path.join(HERE, "fonts", "YatraOne-Regular.ttf")
+    covered = all(ord(c) < 0x180 or "\u0900" <= c <= "\u097f" or "\u2010" <= c <= "\u2027"
+                  for c in text)
+    return path if covered and os.path.exists(path) else None
+
+
+@text_style("yatra")
+def yatra_text(c, line):
+    return big_style(c, line, face=yatra_face(line.text))
+
+
+def wordmark(c, mid):
+    """"lahar" lettered as in the logo. False if it can't be drawn."""
+    face = yatra_face("lahar")
+    big = face and big_text("lahar", min(c.cols * 2 - 8, 150), 60, face, (48, 19, -4))
+    if not big:
+        return False
+    dots, bw, bh = big
+    x0, y0 = c.cols - bw // 2, mid * 4 - bh // 2
+    for key in [k for k in c.dots if abs(k[1] - mid) <= bh // 8 + 1]:
+        del c.dots[key]
+    # teal and marigold shadows under cream, like the logo
+    for off, colour in ((4, (15, 157, 148)), (2, (242, 106, 27)), (0, (255, 241, 208))):
+        for x, y, _ in dots:
+            c.dot(x + x0 + off, y + y0 + off, colour)
+    return True
+
+
+@text_style("wave")
+def wave_text(c, line):
+    t = time.monotonic()
+    return big_style(c, line, lambda x, y: y + int(2.5 * math.sin(x * 0.06 - t * 4))) + 1
+
+
+@text_style("outline")
+def outline_text(c, line):
+    def edges(dots, frac):
+        lit = {(x, y) for x, y, _ in dots}
+        return [(x, y, o) for x, y, o in dots
+                if not {(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)} <= lit]
+    return big_style(c, line, paint=edges)
+
+
+@text_style("typewriter")
+def typewriter_text(c, line):
+    return big_style(c, line, paint=lambda dots, frac: [d for d in dots if d[2] <= frac])
+
+
+def level(bands, u):
+    """Interpolated band value, u from 0 (bass) to 1 (treble)."""
+    u = max(0, min(1, u)) * (len(bands) - 1)
+    i = min(int(u), len(bands) - 2)
+    return bands[i] + (bands[i + 1] - bands[i]) * (u - i)
+
+
+@bar_style("silk")
+def silk(c, bands, mid):
+    t, w, y0 = time.monotonic(), c.cols * 2, mid * 4
+    for x in range(4, w - 4):
+        v = level(bands, abs(x / w - 0.5) * 2)
+        for layer, k in ((0, 1.0), (1, 0.55), (2, 0.3)):
+            off = int(v * 22 * k * (0.75 + 0.25 * math.sin(x * 0.09 - t * 4 + layer * 2)))
+            c.dot(x, y0 - off, mix(x / w, 1 - layer * 0.25))
+            c.dot(x, y0 + off, mix(x / w, 0.6 - layer * 0.15))
+
+
+@bar_style("bars")
+def bars(c, bands, mid):
+    w, floor = c.cols * 2, (mid + 3) * 4
+    for x in range(4, w - 4):
+        if x % 6 < 4:  # 4 dots of bar, 2 of gap
+            v = level(bands, (x - x % 6) / w)
+            for dy in range(max(1, int(v * 30))):
+                c.dot(x, floor - dy, mix(x / w))
+
+
+@bar_style("dots")
+def peak_dots(c, bands, mid):
+    w = c.cols * 2
+    for x in range(4, w - 4, 4):
+        off = int(level(bands, abs(x / w - 0.5) * 2) * 20)
+        for y in (mid * 4 - off, mid * 4 + off):
+            c.dot(x, y, mix(x / w))
+            c.dot(x + 1, y, mix(x / w))
+
+
+@bar_style("rain")
+def rain(c, bands, mid):
+    w = c.cols * 2
+    for x in range(4, w - 4, 5):
+        drop = int(level(bands, x / w) * 28)
+        for dy in range(drop):
+            c.dot(x, (mid - 3) * 4 + dy, mix(x / w, (dy + 1) / drop))
+
+
+PEAKS = {}
+
+
+@bar_style("peaks")
+def falling_peaks(c, bands, mid):
+    w, floor, now = c.cols * 2, (mid + 3) * 4, time.monotonic()
+    for x in range(4, w - 8, 6):
+        h = int(level(bands, x / w) * 28)
+        top, then = PEAKS.get(x, (0, now))
+        top = max(h, top - (now - then) * 18)  # caps fall 18 dots a second
+        PEAKS[x] = top, now
+        for dx in range(4):
+            for dy in range(h):
+                c.dot(x + dx, floor - dy, mix(x / w, 0.7))
+            c.dot(x + dx, floor - int(top) - 2, mix(x / w))
+
+
+@bar_style("ribbon")
+def ribbon(c, bands, mid):
+    t, w = time.monotonic(), c.cols * 2
+    last = None
+    for x in range(4, w - 4):
+        y = mid * 4 + int(level(bands, x / w) * 18 * math.sin(x * 0.12 - t * 5))
+        for yy in range(min(y, last or y), max(y, last or y) + 1):  # join the dots
+            c.dot(x, yy, mix(x / w))
+        last = y
+
+
+@bar_style("off")
+def no_bars(c, bands, mid):
+    pass
+
+
+def load_user_styles():
+    path = os.path.join(HERE, "styles.py")
+    if not os.path.exists(path):
+        return ""
+    try:
+        with open(path) as f:
+            exec(compile(f.read(), path, "exec"), globals())
+        return ""
+    except Exception as e:
+        return f"styles.py: {e}"
+
+
+class Styles:
+    def __init__(self, text=None, bars=None, error=""):
+        self.path = os.path.join(HERE, "state.json")
+        self.choice, self.error = {"text": "yatra", "bars": "silk"}, error
+        try:
+            with open(self.path) as f:
+                self.choice.update(json.load(f))
+        except (OSError, ValueError, TypeError):
+            pass
+        if text:
+            self.choice["text"] = text
+        if bars:
+            self.choice["bars"] = bars
+
+    def cycle(self, kind, table):
+        names = list(table)
+        cur = self.choice[kind]
+        self.choice[kind] = names[(names.index(cur) + 1) % len(names) if cur in names else 0]
+        self.error = ""
+        try:
+            with open(self.path, "w") as f:
+                json.dump(self.choice, f)
+        except OSError:
+            pass
+
+    def draw(self, kind, table, default, *args):
+        """Run the chosen style; a broken one falls back instead of crashing."""
+        try:
+            return table.get(self.choice[kind], table[default])(*args)
+        except Exception as e:
+            self.error = f"{self.choice[kind]}: {e}"
+            return table[default](*args)
+
+
+def render(st, lyr, offset, typing, bands, styles):
+    cols, rows = shutil.get_terminal_size()
+    c = Canvas(cols, rows)
+    grey, white = (105, 108, 130), (205, 208, 225)
+    draw_scene(c, bands)
+    styles.draw("bars", BAR_STYLES, "silk", c, bands, rows - 7)
+    top_h = rows - 13  # lyric area between header and spectrum
+    mid = 3 + top_h // 2
+
+    if not st:
+        below = mid + 9 if wordmark(c, mid - 1) else mid
+        c.text(below, "nothing playing, press / to pick a song", grey)
+    else:
+        title = clean(st["title"])
+        if st.get("artist"):
+            title = f"{st['artist']} · {title}"
+        c.text(1, "♪  " + wrap(title, cols - 8)[0], mix(0.5), True)
+        if st.get("loading"):
+            below = mid + 9 if wordmark(c, mid - 1) else mid
+            c.text(below, "loading" + "." * (int(time.time() * 3) % 4), grey)
+        elif lyr is None:
+            c.text(mid, "fetching lyrics...", grey)
+        else:
+            lines, synced, note = lyr
+            c.text(2, note, grey)
+            pos, dur = st["pos"] + offset, st["dur"]
+            i, frac = 0, 0.0
+            if lines and synced:
+                i = sum(t <= pos for t, _ in lines) - 1
+                if i >= 0:
+                    start = lines[i][0]
+                    end = lines[i + 1][0] if i + 1 < len(lines) else (dur or start + 5)
+                    span = min(end - start, 1 + 0.09 * len(lines[i][1]))
+                    frac = max(0, min(1, (pos - start) / max(span, 0.1)))
+            elif lines and dur:
+                i, frac = min(len(lines) - 1, max(0, int(pos / dur * len(lines)))), 1.0
+            now = lines[i][1] if lines and i >= 0 and lines[i][1] else "♪"
+            age = pos - lines[i][0] if synced and lines and i >= 0 else 1
+            line = SimpleNamespace(text=now, frac=frac, age=max(0, age), mid=mid, height=top_h)
+            half = styles.draw("text", TEXT_STYLES, "yatra", c, line) or 1
+            for y, j, colour in ((mid - half - 1, i - 1, grey), (mid + half + 1, i + 1, white)):
+                if 0 <= j < len(lines) and 3 <= y < rows - 9:
+                    c.text(y, wrap(lines[j][1], cols - 6)[0], colour)
+
+        if not st.get("loading"):
+            bar_w = max(10, min(cols - 16, 60))
+            done = int(bar_w * min(1, st["pos"] / st["dur"])) if st["dur"] else 0
+            left, right = fmt(st["pos"]), fmt(st["dur"])
+            x0 = max(0, (cols - bar_w) // 2)
+            c.text(rows - 3, f"{left} {'─' * bar_w} {right}", grey)
+            x0 = max(0, (cols - (bar_w + len(left) + len(right) + 2)) // 2) + len(left) + 1
+            for n in range(min(done, cols - x0)):
+                c.cells[rows - 3][x0 + n] = ("━", mix(n / bar_w), False)
+            info = ("paused · " if st["paused"] else "") + st["source"]
+            if offset:
+                info += f" · offset {offset:+.1f}s"
+            c.text(rows - 2, info, grey)
+
+    if styles.error:
+        c.text(0, styles.error[:cols], (240, 130, 130))
+    if typing is None:
+        c.text(rows - 1, f"/ search  space pause  [ ] sync  t:{styles.choice['text']}  "
+                         f"b:{styles.choice['bars']}  q quit", grey)
+    else:
+        c.text(rows - 1, f"play › {typing[-(cols - 10):]}█", mix(0), True)
+
+    sys.stdout.write("\x1b[?2026h\x1b[H" + c.output() + "\x1b[?2026l")
+    sys.stdout.flush()
+
+
+def main():
+    style_error = load_user_styles()
+    parser = argparse.ArgumentParser(prog="lahar", description="synced lyrics in the terminal")
+    parser.add_argument("-t", "--text", choices=TEXT_STYLES, help="text style")
+    parser.add_argument("-b", "--bars", choices=BAR_STYLES, help="bar style")
+    parser.add_argument("song", nargs="*", help="song to search for and play")
+    opts = parser.parse_args()
+    if not sys.stdin.isatty():
+        sys.exit("lahar: run me in a terminal")
+    mpv, mpris = Mpv(), Mpris()
+    cache, offset, typing, last_key = {}, 0.0, None, None
+    decoder = codecs.getincrementaldecoder("utf-8")("ignore")
+
+    def play(q):
+        if shutil.which("mpv") and shutil.which("yt-dlp"):
+            mpv.play(q)
+            return True
+        return False
+
+    if opts.song and not play(" ".join(opts.song)):
+        sys.exit("lahar: playing needs mpv and yt-dlp")
+
+    def fetch(key, *args):
+        cache[key] = find_lyrics(*args)
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+    spectrum = None
+    try:
+        tty.setcbreak(fd)
+        query_theme(fd)
+        spectrum = Spectrum()
+        covers = Covers()
+        styles = Styles(opts.text, opts.bars, style_error)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l")
+        while True:
+            st = mpv.state() if mpv.alive() else mpris.state()
+            lyr = None
+            if st and not st.get("loading"):
+                key = (st["artist"], st["title"])
+                if key != last_key:
+                    last_key, offset = key, 0.0
+                if key not in cache:
+                    cache[key] = None
+                    artist = st["artist"]
+                    threading.Thread(target=fetch, daemon=True, args=(
+                        key, artist, st["title"], st["dur"], st["query"])).start()
+                lyr = cache[key]
+            playing = bool(st) and not st.get("paused", True)
+            covers.update(st.get("art") if st else "")
+            render(st, lyr, offset, typing, spectrum.bands(playing), styles)
+
+            if not select.select([fd], [], [], 0.03)[0]:
+                continue
+            data = decoder.decode(os.read(fd, 1024))
+            if typing is not None:
+                if data == "\x1b":
+                    typing = None
+                    continue
+                if data.startswith("\x1b"):
+                    continue
+                for ch in data:
+                    if ch in "\r\n":
+                        if typing.strip() and not play(typing.strip()):
+                            typing = "install mpv and yt-dlp first"
+                        else:
+                            typing = None
+                        break
+                    if ch in "\x7f\b":
+                        typing = typing[:-1]
+                    elif ch.isprintable():
+                        typing += ch
+            elif data == "q":
+                break
+            elif data == "/":
+                typing = ""
+            elif data == "t":
+                styles.cycle("text", TEXT_STYLES)
+            elif data == "b":
+                styles.cycle("bars", BAR_STYLES)
+            elif data == "s":
+                mpv.stop()
+            elif data in "[]":
+                offset += 0.25 if data == "]" else -0.25
+            elif data == " ":
+                if mpv.alive():
+                    mpv.cmd("cycle", "pause")
+                elif st:
+                    subprocess.run(["playerctl", "-p", st["source"], "play-pause"],
+                                   capture_output=True)
+                    mpris.stamp = 0
+            elif data in ("\x1b[C", "\x1b[D"):
+                step = 5 if data == "\x1b[C" else -5
+                if mpv.alive():
+                    mpv.cmd("seek", step)
+                elif st:
+                    subprocess.run(["playerctl", "-p", st["source"], "position",
+                                    f"{abs(step)}{'+' if step > 0 else '-'}"],
+                                   capture_output=True)
+                    mpris.stamp = 0
+    except KeyboardInterrupt:
+        pass
+    finally:
+        mpv.stop()
+        if spectrum:
+            spectrum.close()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stdout.write("\x1b[?25h\x1b[?1049l")
+
+
+if __name__ == "__main__":
+    main()

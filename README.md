@@ -1,0 +1,114 @@
+<p align="center"><img src="logo.svg" alt="lahar" width="600"></p>
+
+# lahar
+
+Synced lyrics in your terminal: large Braille lettering, a spectrum, and
+colours taken from the song's cover. Inspired by
+[brume](https://github.com/PzN2s/brume).
+
+## Requirements
+
+Linux, Python 3.8+, and a truecolor terminal with a Braille-capable font
+(written with kitty in mind). Around 100x32 cells looks best.
+
+| Package | Needed for |
+|---|---|
+| `mpv`, `yt-dlp` | searching and playing songs |
+| `playerctl` | following other players (MPRIS) |
+| `python-pillow` | large lettering and cover colours (optional) |
+| `cava` | spectrum that reacts to real audio (optional) |
+
+On Arch based systems:
+
+    sudo pacman -S mpv yt-dlp playerctl python-pillow cava
+
+## Install
+
+Everything stays in one folder:
+
+    lahar/
+      lahar.py      the program
+      styles.py     your own styles (optional)
+      README.md
+      fonts/        Yatra One, the logo typeface (OFL.txt is its licence)
+      logo.svg      the logo
+      state.json    last used styles, created when you press t or b
+
+From inside it:
+
+    chmod +x lahar.py
+    ./lahar.py
+
+To run it as `lahar` from anywhere, link it instead of copying it:
+
+    mkdir -p ~/.local/bin
+    ln -sf "$PWD/lahar.py" ~/.local/bin/lahar
+
+## Usage
+
+    lahar                      # follow whatever is playing
+    lahar artist song name   # search YouTube, play, show lyrics
+
+| Key | Action |
+|---|---|
+| `/` | search and play a song |
+| `space` | pause or resume |
+| left, right | seek 5 seconds |
+| `[`, `]` | shift lyric timing by 0.25 s |
+| `t` | next text style |
+| `b` | next bar style |
+| `s` | stop playback started by lahar |
+| `q` | quit |
+
+## Styles
+
+Text: `yatra` (default), `plain`, `big`, `wave`, `outline`, `typewriter`, `caps`, `bounce`
+
+Bars: `silk`, `bars`, `dots`, `rain`, `peaks`, `ribbon`, `off`, `skyline`
+
+Your last choice is remembered. You can also pick with flags:
+
+    lahar -t wave -b peaks
+
+## Writing your own
+
+Add them to `styles.py` in this folder and restart lahar. `caps`, `bounce`
+and `skyline` are there as examples.
+
+A style is a decorated function.
+
+**`@text_style("name")`** receives `(c, line)` and returns how many rows it
+used above and below the centre.
+
+| Field | Meaning |
+|---|---|
+| `line.text` | the current lyric line |
+| `line.frac` | sweep progress, 0 to 1 |
+| `line.age` | seconds since the line started |
+| `line.mid` | centre row |
+| `line.height` | rows in the lyric area |
+
+**`@bar_style("name")`** receives `(c, bands, mid)`: 32 values from 0 to 1
+and the row to draw around.
+
+| Helper | Does |
+|---|---|
+| `c.cols`, `c.rows` | window size in cells |
+| `c.dot(x, y, rgb)` | one Braille dot (2 per column, 4 per row) |
+| `c.text(row, string, rgb)` | centred text |
+| `mix(u, k=1.0)` | colour at `u` in the gradient, `k` sets brightness |
+| `level(bands, u)` | band value at `u` |
+| `big_style(c, line, move, paint)` | large lettering; `move(x, y)` returns a new y, `paint(dots, frac)` filters dots |
+
+A style that crashes shows its error on the top line and the default takes
+over. `styles.py` is ordinary Python with full access to your account, so read
+other people's files before using them.
+
+## Troubleshooting
+
+- **Small text:** enlarge the window or install `python-pillow`.
+- **Wave ignores the music:** install `cava`. Without it the motion is canned.
+- **Lyrics early or late:** nudge with `[` and `]`.
+- **No lyrics:** they come from [LRCLIB](https://lrclib.net), which may not
+  have the track.
+- **No cover colours:** local files played through lahar are not supported yet.
