@@ -44,15 +44,115 @@ def api(params):
         return json.load(r)
 
 
-def find_lyrics(artist, title, duration, query=""):
+LENGTH = re.compile(r"\s*\[(\d+):([0-5]\d)\]$")  # "Artist - Title [3:45]"
+OTHER_VERSION = ("live", "remix", "cover", "karaoke", "instrumental", "sped up", "slowed",
+                 "reverb", "nightcore", "8d", "acoustic", "reaction", "1 hour", "loop")
+
+
+def split_song(line):
+    """A queue or playlist line -> (what to search for, length in seconds or 0)."""
+    m = LENGTH.search(line)
+    return (line[:m.start()], int(m[1]) * 60 + int(m[2])) if m else (line, 0)
+
+
+def words(text):
+    return set(re.findall(r"[^\s\-()\[\]|,.:;'\"!?&/]+", text.lower()))
+
+
+def score(hit, query, length, rank):
+    """How likely a search result is to be the plain recording of the song."""
+    title, channel = (hit.get("title") or "").lower(), (hit.get("channel") or "").lower()
+    wanted = words(query)
+    points = 10 * len(wanted & words(f"{title} {channel}")) / max(1, len(wanted)) - rank / 2
+    if channel.endswith(" - topic"):
+        points += 4
+    if "official audio" in title:
+        points += 3
+    if "music video" in title or "official video" in title:
+        points -= 2
+    for word in OTHER_VERSION:
+        pattern = rf"\b{word}\b"
+        if re.search(pattern, title):  # wanted only if you asked for it
+            points += 8 if re.search(pattern, query.lower()) else -8
+    if length and hit.get("duration"):
+        gap = abs(hit["duration"] - length)
+        points += 8 if gap <= 2 else -min(gap / 3, 10)
+    return points
+
+
+def needs_search(query):
+    return "://" not in query and not os.path.exists(query)
+
+
+def start_search(query, out):
+    return subprocess.Popen(
+        ["yt-dlp", "--quiet", "--no-warnings", "--flat-playlist", "-J", "--", f"ytsearch5:{query}"],
+        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def best_hit(path, query, length):
+    try:
+        with open(path) as f:
+            hits = [h for h in json.load(f)["entries"] if h and h.get("url")]
+        return max(enumerate(hits), key=lambda x: score(x[1], query, length, x[0]))[1]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def video_info(url):
+    """The song details and captions yt-dlp knows for a video."""
+    try:
+        out = subprocess.run(["yt-dlp", "--quiet", "--no-warnings", "--no-playlist", "-J", "--", url],
+                             capture_output=True, text=True, timeout=30).stdout
+        return json.loads(out)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def captions(info):
+    """Timed lines from captions someone uploaded (never the automatic ones)."""
+    subs = {k: v for k, v in (info.get("subtitles") or {}).items() if k != "live_chat"}
+    # the song's own language; a translation would be worse than nothing
+    lang = info.get("language")
+    key = next((k for k in subs if lang and k.split("-")[0] == lang.split("-")[0]), None)
+    if not key:
+        key = next(iter(subs)) if len(subs) == 1 else next((k for k in subs if k.startswith("en")), None)
+    url = next((f["url"] for f in subs.get(key, []) if f.get("ext") == "json3"), None)
+    if not url:
+        return []
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            events = json.load(r)["events"]
+        lines = []
+        for e in events:
+            text = "".join(seg.get("utf8", "") for seg in e.get("segs", []))
+            text = " ".join(text.replace("♪", " ").split())
+            if text and not re.fullmatch(r"[\[(].*[\])]", text):  # skip "[Music]"
+                lines.append((e["tStartMs"] / 1000, text))
+        return lines
+    except Exception:
+        return []
+
+
+def find_lyrics(artist, title, duration, query="", url="", info=None):
     """Returns (lines, synced, note)."""
+    if info is None:
+        info = video_info(url) if url else {}
+    query = split_song(query)[0]
     tries = []
+    who = ", ".join(info.get("artists") or []) or info.get("artist") or ""
+    if info.get("track") and who:  # the real song details beat the video title
+        tries.append({"track_name": clean(info["track"]), "artist_name": who.split(",")[0]})
+    if " - " in query:
+        name, track = query.split(" - ", 1)
+        tries.append({"track_name": clean(track), "artist_name": name.split(",")[0]})
     if artist:
         tries.append({"track_name": clean(title), "artist_name": artist})
     tries.append({"q": clean(f"{artist} {title}".strip())})
     if query:
         tries.append({"q": query})
-    plain, failed = None, False
+    plain, far, failed = None, None, False
+    gap = lambda h: abs((h.get("duration") or 0) - duration) if duration else 0
     for params in tries:
         try:
             hits = api(params)
@@ -61,11 +161,18 @@ def find_lyrics(artist, title, duration, query=""):
             continue
         synced = [h for h in hits if h.get("syncedLyrics")]
         if synced:
-            gap = lambda h: abs((h.get("duration") or 0) - duration) if duration else 0
             best = min(synced, key=gap)
-            note = "timing may drift, nudge with [ ]" if gap(best) > 5 else ""
-            return parse_lrc(best["syncedLyrics"]), True, note
+            if gap(best) <= 3:
+                return parse_lrc(best["syncedLyrics"]), True, ""
+            if not far or gap(best) < gap(far):
+                far = best
         plain = plain or next((h["plainLyrics"] for h in hits if h.get("plainLyrics")), None)
+    lines = captions(info)  # timed to this very video
+    if len(lines) > 3:
+        return lines, True, "using the video's captions"
+    if far:
+        note = "timing may drift, nudge with [ ]" if gap(far) > 5 else ""
+        return parse_lrc(far["syncedLyrics"]), True, note
     if plain:
         return [(0, l) for l in plain.splitlines()], False, "unsynced, scrolling by estimate"
     return [], False, "couldn't reach lrclib" if failed else "no lyrics found"
@@ -75,29 +182,42 @@ class Preloader:
     """Downloads the next queued song ahead of time, to a temporary folder."""
 
     def __init__(self):
-        self.query, self.proc, self.dir = None, None, None
+        self.query, self.proc, self.dir, self.step = None, None, None, None
 
     def want(self, query):
-        """Keep the download in step with the song that is next in the queue."""
-        if query == self.query:
-            return  # already fetching it, or it failed and will just stream
-        self.close()
-        self.query = query
-        if not query or os.path.exists(query) or not shutil.which("yt-dlp"):
-            return
-        self.dir = tempfile.mkdtemp(prefix="lahar-")
-        target = query if "://" in query else f"ytsearch1:{query}"
+        """Call every frame: keeps the download in step with the next queued song."""
+        if query != self.query:
+            self.close()
+            self.query = query
+            if not query or os.path.exists(query) or not shutil.which("yt-dlp"):
+                return
+            self.dir = tempfile.mkdtemp(prefix="lahar-")
+            what, _ = split_song(query)
+            if needs_search(what):
+                self.step = "search"
+                with open(os.path.join(self.dir, "search.json"), "w") as out:
+                    self.proc = start_search(what, out)
+            else:
+                self.download(what)
+        elif self.step == "search" and self.proc.poll() is not None:
+            what, length = split_song(query)
+            hit = best_hit(os.path.join(self.dir, "search.json"), what, length)
+            self.download(hit["url"] if hit else f"ytsearch1:{what}")
+
+    def download(self, target):
+        self.step = "download"
         with open(os.path.join(self.dir, "info.json"), "w") as out:
             self.proc = subprocess.Popen(
                 ["yt-dlp", "--quiet", "--no-warnings", "--no-playlist", "-f", "bestaudio/best",
                  "-o", os.path.join(self.dir, "audio.%(ext)s"), "--no-simulate", "--print",
-                 "after_move:%(.{filepath,title,duration,webpage_url})j", "--", target],
+                 "after_move:%(.{filepath,title,duration,webpage_url,track,artist,artists,"
+                 "language,subtitles})j", "--", target],
                 stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
                 start_new_session=True)  # so ffmpeg children can be stopped too
 
     def ready(self):
         """Details of the finished download, or None."""
-        if not self.proc or self.proc.poll() != 0:
+        if self.step != "download" or self.proc.poll() != 0:
             return None
         try:
             with open(os.path.join(self.dir, "info.json")) as f:
@@ -112,7 +232,7 @@ class Preloader:
         """Hand a finished download to the player, which then deletes it."""
         info = self.ready() if query == self.query else None
         if info:
-            self.query, self.proc, self.dir = None, None, None
+            self.query, self.proc, self.dir, self.step = None, None, None, None
         return info
 
     def close(self):
@@ -124,27 +244,47 @@ class Preloader:
             self.proc.wait()
         if self.dir:
             shutil.rmtree(self.dir, ignore_errors=True)
-        self.query, self.proc, self.dir = None, None, None
+        self.query, self.proc, self.dir, self.step = None, None, None, None
 
 
 class Mpv:
     def __init__(self):
         self.proc, self.query, self.info = None, "", None
+        self.found, self.url, self.title = None, "", ""  # pending search results, video address
         self.sock = os.path.join(tempfile.gettempdir(), f"lahar-{os.getpid()}.sock")
 
     def play(self, query, info=None):
         """info is a finished preload of this query, if there is one."""
         self.stop()
         self.query, self.info = query, info
-        extra = []
+        what, _ = split_song(query)
         if info:
-            target = info["filepath"]
-            extra = [f"--force-media-title={info.get('title') or query}"]
+            self.start(info["filepath"], info.get("title") or what, info.get("webpage_url"))
+        elif needs_search(what):
+            self.found = tempfile.NamedTemporaryFile("r", suffix=".json", delete=False).name
+            with open(self.found, "w") as out:
+                self.proc = start_search(what, out)
         else:
-            target = query if "://" in query or os.path.exists(query) else f"ytdl://ytsearch1:{query}"
+            self.start(what, url=what if "://" in what else "")
+
+    def start(self, target, title="", url=""):
+        self.url, self.title = url or "", title
+        extra = [f"--force-media-title={title}"] if title else []
         self.proc = subprocess.Popen(
             ["mpv", "--no-video", "--no-terminal", f"--input-ipc-server={self.sock}", *extra, target],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def tick(self):
+        """Once the search is done, play the best result."""
+        if self.found and self.proc.poll() is not None:
+            what, length = split_song(self.query)
+            hit = best_hit(self.found, what, length)
+            os.unlink(self.found)
+            self.found = None
+            if hit:
+                self.start(hit["url"], hit.get("title") or what, hit["url"])
+            else:
+                self.start(f"ytdl://ytsearch1:{what}")
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -166,17 +306,18 @@ class Mpv:
     def state(self):
         pos = self.cmd("get_property", "time-pos")
         if pos is None:
-            return {"loading": True, "title": self.query}
+            return {"loading": True, "title": split_song(self.query)[0]}
         meta = self.cmd("get_property", "metadata") or {}
         meta = {k.lower(): v for k, v in meta.items()}
         return {
-            "title": self.cmd("get_property", "media-title") or self.query,
+            # the title we set is steady; mpv can be slow to answer at first
+            "title": self.title or self.cmd("get_property", "media-title") or split_song(self.query)[0],
             "artist": "",  # YouTube 'artist' is often the uploader
             "uploader": meta.get("uploader", ""),
             "pos": pos,
             "dur": self.cmd("get_property", "duration") or 0,
             "paused": bool(self.cmd("get_property", "pause")),
-            "query": self.query, "source": "mpv",
+            "query": self.query, "source": "mpv", "url": self.url,
             "art": youtube_thumb((self.info or {}).get("webpage_url"), meta.get("purl"),
                                  self.cmd("get_property", "path")),
         }
@@ -185,7 +326,10 @@ class Mpv:
         if self.alive():
             self.proc.terminate()
             self.proc.wait()
-        self.proc = None
+        self.proc, self.url, self.title = None, "", ""
+        if self.found:
+            os.unlink(self.found)
+            self.found = None
         if self.info:
             shutil.rmtree(self.info["dir"], ignore_errors=True)
             self.info = None
@@ -837,6 +981,7 @@ def import_playlist(path, name=None):
             keys = {k.strip().lower(): k for k in rows.fieldnames or []}
             title = keys.get("track name")
             artist = keys.get("artist name(s)") or keys.get("artist name")
+            length = keys.get("track duration (ms)") or keys.get("duration (ms)")
             if not title:
                 raise ValueError("no 'Track Name' column in this CSV")
             songs = []
@@ -844,7 +989,12 @@ def import_playlist(path, name=None):
                 who = ", ".join((row.get(artist) or "").split(";"))
                 what = (row[title] or "").strip()
                 if what:
-                    songs.append(f"{who} - {what}" if who else what)
+                    song = f"{who} - {what}" if who else what
+                    ms = (row.get(length) or "").strip()
+                    if ms.isdigit():
+                        sec = round(int(ms) / 1000)
+                        song += f" [{sec // 60}:{sec % 60:02d}]"
+                    songs.append(song)
         else:
             songs = [l.strip() for l in f if l.strip() and not l.startswith("#")]
     if not songs:
@@ -1300,9 +1450,10 @@ def main():
         styles = Styles(opts.text, opts.bars, style_error, opts.theme)
         sys.stdout.write("\x1b[?1049h\x1b[?25l")
         while True:
+            mpv.tick()
             if mpv.proc is not None and not mpv.alive():  # song ended, not stopped by us
                 if mpv.proc.returncode:
-                    lib.say(f"couldn't play: {mpv.query}")
+                    lib.say(f"couldn't play: {split_song(mpv.query)[0]}")
                 mpv.proc = None
                 if lib.queue:
                     lib.next()
@@ -1314,11 +1465,12 @@ def main():
                 loader.want(lib.queue[0] if lib.queue else None)
             upcoming = loader.ready()
             if upcoming:  # its lyrics and cover can be fetched early too
-                title = upcoming.get("title") or loader.query
+                title = upcoming.get("title") or split_song(loader.query)[0]
                 if ("", title) not in cache:
                     cache["", title] = None
                     threading.Thread(target=fetch, daemon=True, args=(
-                        ("", title), "", title, upcoming.get("duration") or 0, loader.query)).start()
+                        ("", title), "", title, upcoming.get("duration") or 0, loader.query,
+                        "", upcoming)).start()
                 covers.fetch(youtube_thumb(upcoming.get("webpage_url")))
             lyr = None
             if st and not st.get("loading"):
@@ -1329,7 +1481,7 @@ def main():
                     cache[key] = None
                     artist = st["artist"]
                     threading.Thread(target=fetch, daemon=True, args=(
-                        key, artist, st["title"], st["dur"], st["query"])).start()
+                        key, artist, st["title"], st["dur"], st["query"], st.get("url", ""))).start()
                 lyr = cache[key]
             # for mpv, keep the words that found the song, so it plays the same again
             lib.current = ""

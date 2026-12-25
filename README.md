@@ -146,3 +146,11 @@ path, or run:
 
     lahar --import ~/Downloads/my_playlist.csv
     lahar --playlist my_playlist
+
+## Getting the right version
+
+lahar checks the top five YouTube results and prefers plain audio uploads over
+music videos, live versions and remixes (unless you ask for one). Playlists
+imported from Spotify keep each song's length, shown as `[3:45]`, and the closest
+upload wins. If no synced lyrics fit the length, lahar uses the video's own
+captions when someone has uploaded them.
