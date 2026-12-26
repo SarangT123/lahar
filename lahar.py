@@ -1432,6 +1432,7 @@ class Autoplay:
         self.path = os.path.join(HERE, "history.json")
         self.heard, self.skips = [], {}
         self.found, self.busy, self.after = None, False, 0
+        self.problem = ""
         self.song, self.pos, self.dur = "", 0, 0
         try:
             with open(self.path) as f:
@@ -1467,8 +1468,10 @@ class Autoplay:
         def work():
             try:
                 self.found = discover(seed, set(self.heard), dict(self.skips))
-            except Exception:
-                pass
+                if not self.found:
+                    self.problem = "autoplay found no new song"
+            except Exception as e:
+                self.problem = f"autoplay couldn't reach Deezer: {e}"
             if not self.found:
                 self.after = time.monotonic() + 30  # don't hammer a failing service
             self.busy = False
@@ -2031,9 +2034,18 @@ def main():
                 waiting = True
                 if lib.queue:
                     lib.next()
+                elif not styles.choice["autoplay"]:
+                    waiting = False
+                    lib.say("queue finished. Autoplay is off, turn it on with ,")
             if mpv.alive():
                 waiting = False
-            st = mpv.state() if mpv.alive() else mpris.state()
+            if mpv.alive():
+                st = mpv.state()
+            elif waiting and styles.choice["autoplay"]:
+                # stay here, don't jump to the browser while picking the next song
+                st = {"loading": True, "title": "finding the next song"}
+            else:
+                st = mpris.state()
             if mpv.alive() and st:
                 auto.note(mpv.query, st.get("pos"), st.get("dur"))
             if not styles.choice["autoplay"]:
@@ -2041,8 +2053,13 @@ def main():
                 auto.take()
             elif (mpv.alive() or waiting) and not lib.queue:
                 auto.want(auto.song)
+                if auto.problem:
+                    waiting = False
+                    lib.say(auto.problem)
+                    auto.problem = ""
                 found = auto.take()
                 if found:
+                    lib.say(f"autoplay queued: {name_of(found)}")
                     lib.queue.append(found)
                     lib.auto = found
                     if waiting:  # the last song ended before we had one
@@ -2137,6 +2154,7 @@ def main():
             elif data == "b":
                 styles.cycle("bars", BAR_STYLES)
             elif data == "s":
+                waiting = False
                 mpv.stop()
             elif data in "[]":
                 offset += 0.25 if data == "]" else -0.25
