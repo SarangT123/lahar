@@ -1,2 +1,5 @@
 playlists/*
-history.json
+taste.db
+taste.db-journal
+taste-export.json
+__pycache__/

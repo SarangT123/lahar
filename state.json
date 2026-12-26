@@ -1,1 +1,1 @@
-{"theme": "lahar", "text": "wave", "bars": "bars", "video": "music video", "brightness": "25%", "preload": true, "motes": true, "neighbours": true, "progress": true, "hints": false}
+{"theme": "lahar", "text": "wave", "bars": "skyline", "video": "off", "brightness": "25%", "background": "generative", "lyrics": "captions", "preload": true, "autoplay": true, "effect": "stars", "neighbours": true, "progress": true, "hints": true}

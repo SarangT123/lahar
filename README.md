@@ -29,6 +29,8 @@ Everything stays in one folder:
 
     lahar/
       lahar.py      the program
+      recommend.py  autoplay and your taste profile
+      taste.db      what it has learned about you (created when you play)
       styles.py     your own styles (optional)
       README.md
       fonts/        Yatra One, the logo typeface (OFL.txt is its licence)
@@ -59,6 +61,7 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 | `+` | add the current song to a playlist |
 | `u` | show the queue |
 | `p` | show playlists |
+| `i` | show your taste profile |
 | `space` | pause or resume |
 | left, right | seek 5 seconds |
 | `[`, `]` | shift lyric timing by 0.25 s |
@@ -184,7 +187,28 @@ Changing it reloads the current song's lyrics.
 
 ## Autoplay
 
-Turn on "Autoplay new songs" in settings. When nothing is queued, lahar picks a
-song you have not heard from related artists (using Deezer's catalogue) and puts
-it in the queue. Songs you add go ahead of it. Skipping an artist in the first
-30 seconds makes them less likely. History is kept in `history.json`.
+Turn on "Autoplay new songs" in settings. When nothing is queued, lahar looks at
+the YouTube Mix of up to three recent songs (your own picks first), and its own
+small model chooses one. The message that announces the song says why.
+
+The model learns from the autoplay songs you finish or skip. It remembers which
+artists you finish, lets old plays count less over time, avoids recent songs and
+artists, and now and then takes a chance on something else. If the Mix can't be
+reached, it replays songs you finished before.
+
+## Your taste
+
+Everything lahar plays is recorded in `taste.db` in this folder, even with
+autoplay off. Other players it follows are not recorded. The file stays on your
+computer; YouTube only sees the searches and Mix requests made through `yt-dlp`.
+
+Press `i` to see what it knows. Left and right switch between the three pages.
+
+| Page | Shows | Keys |
+|---|---|---|
+| your taste | traits (after 20 plays), why this song, model weights | `P` pause learning, `w` export, `R` twice erases all |
+| artists | plays and skips per artist | `m` more, `v` less (again to undo), `x` twice forgets |
+| history | every recorded play | `x` twice forgets the song |
+
+A skip means you moved on within the first 30 seconds. A song counts as finished
+at 80%. Stopping or quitting part way is not counted against it.

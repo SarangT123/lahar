@@ -12,6 +12,8 @@ import random, sys, tempfile, termios, threading, time, tty, unicodedata, zlib
 import urllib.parse, urllib.request
 from types import SimpleNamespace
 
+import recommend
+
 try:
     from PIL import Image, ImageDraw, ImageFont
 except ImportError:  # still works, just without big lyrics
@@ -307,6 +309,7 @@ class Preloader:
 class Mpv:
     def __init__(self):
         self.proc, self.query, self.info = None, "", None
+        self.serial = 0  # counts songs, so a replay is a new play
         self.found, self.url, self.title = None, "", ""  # pending search results, video address
         self.sock = os.path.join(tempfile.gettempdir(), f"lahar-{os.getpid()}.sock")
 
@@ -314,6 +317,7 @@ class Mpv:
         """info is a finished preload of this query, if there is one."""
         self.stop()
         self.query, self.info = query, info
+        self.serial += 1
         what, _ = split_song(query)
         name = name_of(query)
         if info:
@@ -1378,110 +1382,6 @@ def import_playlist(path, name=None):
     return name, len(songs)
 
 
-# ---- autoplay: discover new songs ---------------------------------------
-# Deezer (no key needed) says which artists are related and what their top songs
-# are; the choosing is done here. It remembers what you heard and skipped.
-def deezer(path, **params):
-    url = f"https://api.deezer.com/{path}?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={"User-Agent": "lahar/1.0"})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return json.load(r).get("data") or []
-
-
-def song_key(name):
-    """Title only, so another upload of a song you heard counts as heard."""
-    title = name_of(name).split(" - ", 1)[-1]
-    return " ".join(re.sub(r"[(\[].*?[)\]]", " ", title.lower()).split())
-
-
-def seed_artist(seed):
-    hits = deezer("search", q=clean(name_of(seed)), limit=1)
-    return hits[0]["artist"] if hits else None
-
-
-def discover(seed, heard, skips, rng=random):
-    """A new "Artist - Title [m:ss]" related to the seed, or None."""
-    artist = seed_artist(seed) if seed else None
-    for _ in range(5):
-        if artist:
-            near = [a for a in deezer(f"artist/{artist['id']}/related", limit=15)
-                    if skips.get(a["name"], 0) < 3]
-            roll = rng.random()  # mostly neighbours, sometimes further out
-            pick = artist if roll < 0.15 or not near else rng.choice(near)
-            if roll > 0.85 and near:
-                pick = rng.choice(deezer(f"artist/{pick['id']}/related", limit=10) or near)
-            if skips.get(pick["name"], 0) >= 3:
-                continue  # you keep skipping them
-            tracks = deezer(f"artist/{pick['id']}/top", limit=25)
-        else:  # nothing to go on yet: today's chart
-            tracks = deezer("chart/0/tracks", limit=50)
-        fresh = [t for t in tracks if song_key(t["title"]) not in heard
-                 and skips.get(t["artist"]["name"], 0) < 3]
-        if fresh:
-            # better known songs a bit more often; skipped artists less
-            weights = [(len(fresh) - i) ** 0.5 / (1 + skips.get(t["artist"]["name"], 0))
-                       for i, t in enumerate(fresh)]
-            t = rng.choices(fresh, weights)[0]
-            sec = t.get("duration") or 0
-            return f"{t['artist']['name']} - {t['title']} [{sec // 60}:{sec % 60:02d}]"
-    return None
-
-
-class Autoplay:
-    def __init__(self):
-        self.path = os.path.join(HERE, "history.json")
-        self.heard, self.skips = [], {}
-        self.found, self.busy, self.after = None, False, 0
-        self.problem = ""
-        self.song, self.pos, self.dur = "", 0, 0
-        try:
-            with open(self.path) as f:
-                saved = json.load(f)
-            self.heard, self.skips = list(saved["heard"]), dict(saved["skips"])
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-
-    def note(self, song, pos, dur):
-        """Call while mpv plays: remembers songs, and skips in the first 30 s."""
-        if song != self.song:
-            if self.song:
-                artist = name_of(self.song).split(" - ")[0]
-                if self.dur > 60 and self.pos < 30:
-                    self.skips[artist] = self.skips.get(artist, 0) + 1
-                elif self.pos >= 30 and artist in self.skips:
-                    self.skips[artist] -= 1  # you listened, so forgive a little
-            self.song, self.pos, self.dur = song, 0, 0
-            self.heard = (self.heard + [song_key(song)])[-500:]
-            try:
-                with open(self.path, "w") as f:
-                    json.dump({"heard": self.heard, "skips": self.skips}, f)
-            except OSError:
-                pass
-        self.pos, self.dur = pos or self.pos, dur or self.dur
-
-    def want(self, seed):
-        """Look for the next song in the background."""
-        if self.busy or self.found or time.monotonic() < self.after:
-            return
-        self.busy = True
-
-        def work():
-            try:
-                self.found = discover(seed, set(self.heard), dict(self.skips))
-                if not self.found:
-                    self.problem = "autoplay found no new song"
-            except Exception as e:
-                self.problem = f"autoplay couldn't reach Deezer: {e}"
-            if not self.found:
-                self.after = time.monotonic() + 30  # don't hammer a failing service
-            self.busy = False
-        threading.Thread(target=work, daemon=True).start()
-
-    def take(self):
-        found, self.found = self.found, None
-        return found
-
-
 class Library:
     """The queue, the list panels, and short status messages."""
 
@@ -1493,6 +1393,8 @@ class Library:
         self.doomed = None  # playlist waiting for a second x
         self.hits, self.searching, self.found = [], None, ""
         self.auto = None  # the queue line autoplay put there
+        self.taste, self.autoplay, self.tab = None, None, 0  # for the taste panel
+        self.cached = None, []
         self.message, self.until = "", 0
 
     def say(self, message):
@@ -1548,7 +1450,63 @@ class Library:
             os.unlink(self.found)
         self.searching, self.found = None, ""
 
+    def taste_rows(self):
+        """(what it is about, label, value) for the open tab of the taste panel."""
+        # drawn every frame, so only work it out again when something changes
+        key = (self.tab, self.taste.db.total_changes, self.autoplay.why)
+        if key != self.cached[0]:
+            self.cached = key, self.build_taste_rows()
+        return self.cached[1]
+
+    def build_taste_rows(self):
+        if self.tab == 1:
+            return self.taste.artists()
+        if self.tab == 2:
+            return self.taste.history()
+        rows = [(None, label, value) for label, value in self.taste.overview()]
+        if self.autoplay.why:
+            parts = self.autoplay.why.split(", ")
+            rows += [(None, "why this song:" if i == 0 else "  and", part)
+                     for i, part in enumerate(parts)]
+        return rows + [(None, label, value) for label, value in self.taste.model_rows()]
+
+    def taste_key(self, k, chosen, doomed):
+        if k in ("\x1b[C", "\x1b[D", "\t", "h"):
+            self.tab = (self.tab + (-1 if k in ("\x1b[D", "h") else 1)) % 3
+            self.row = 0
+        elif k == "P":
+            self.taste.toggle_pause()
+            self.say("learning paused" if self.taste.paused else "learning again")
+        elif k == "w":
+            try:
+                self.say(f"saved {self.taste.export()}")
+            except OSError as e:
+                self.say(f"couldn't export: {e}")
+        elif k == "R":
+            if doomed != "everything":
+                self.doomed = "everything"
+                self.say("press R again to erase all it knows about you")
+            else:
+                self.taste.reset()
+                self.autoplay.why = ""
+                self.say("erased")
+        elif self.tab and chosen:
+            about = chosen[0]
+            if k == "x":
+                if doomed != about:
+                    self.doomed = about
+                    self.say(f"press x again to forget '{chosen[1]}'")
+                else:
+                    (self.taste.forget_artist if self.tab == 1 else self.taste.forget_song)(about)
+                    self.say(f"forgot '{chosen[1]}'")
+            elif self.tab == 1 and k in ("m", "v"):
+                self.taste.set_mark(about, 1 if k == "m" else -1)
+                order = [r[0] for r in self.taste.artists()]
+                self.row = order.index(about)  # follow it to its new place
+
     def rows(self):
+        if self.view == "taste":
+            return self.taste_rows()
         if self.view == "results":
             return [result_line(h) for h in self.hits]
         if self.view == "queue":
@@ -1631,7 +1589,7 @@ class Library:
         chosen = rows[self.row] if self.row < len(rows) else None
         enter = k in ("\r", "\n")
         doomed, self.doomed = self.doomed, None
-        if k in ("q", "\x1b") or k == {"queue": "u", "lists": "p"}.get(self.view):
+        if k in ("q", "\x1b") or k == {"queue": "u", "lists": "p", "taste": "i"}.get(self.view):
             if self.view == "pick":
                 self.done_picking()
             elif self.view == "songs":
@@ -1643,6 +1601,8 @@ class Library:
             self.row -= 1
         elif k in ("\x1b[B", "j"):
             self.row += 1
+        elif self.view == "taste":
+            self.taste_key(k, chosen, doomed)
         elif self.view == "pick":
             if k == "n":
                 return "new playlist"
@@ -1821,9 +1781,17 @@ def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
 
 
 def draw_library(c, lib):
-    songs = [(f"{n}. {show_song(song)}", "") for n, song in enumerate(lib.rows(), 1)]
+    listed = [] if lib.view == "taste" else lib.rows()  # taste rows aren't song lines
+    songs = [(f"{n}. {show_song(song)}", "") for n, song in enumerate(listed, 1)]
     names = [(name, "") for name in playlist_names()]
-    if lib.view == "results":
+    if lib.view == "taste":
+        rows = [(label, value) for _, label, value in lib.rows()]
+        tab = ("your taste", "artists", "history")[lib.tab]
+        keys = ("P pause  w export  R erase all", "m more  v less  x forget  P pause",
+                "x forget  w export  R erase all")[lib.tab]
+        draw_panel(c, f"{tab}  {lib.tab + 1}/3", rows, lib.row, ["←→ switch  i close", keys],
+                   "nothing recorded yet")
+    elif lib.view == "results":
         draw_panel(c, "search results", songs, lib.row,
                    ["enter play  a queue  + to playlist", "f search again  esc close"],
                    "searching…" if lib.searching else "nothing found, press f to try again")
@@ -1929,7 +1897,7 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
     if typing is None:
         if styles.choice["hints"]:
             queued = f" ({len(lib.queue)})" if lib.queue else ""
-            hint = (f"/ play  f search  a add  + save  n next  u queue{queued}  p lists  "
+            hint = (f"/ play  f search  a add  + save  n next  u queue{queued}  p lists  i taste  "
                     "space pause  , settings  q quit")
             c.text(rows - 1, fit(hint if width(hint) <= cols else
                                  "/ play  f search  u queue  , settings  q quit", cols), grey)
@@ -1960,6 +1928,24 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
         c.pixels = frame[0]
     sys.stdout.write("\x1b[?2026h\x1b[H" + image + "\x1b[H" + c.output() + "\x1b[?2026l")
     sys.stdout.flush()
+
+
+def heard_song(mpv, st, pick):
+    """What to record about the song mpv is playing."""
+    if pick:
+        return {"artist": pick["artist"], "title": pick["title"], "url": pick["url"],
+                "source": "autoplay", "feats": pick["feats"], "why": pick["why"]}
+    info = mpv.info or {}  # a preloaded song comes with proper artist and track names
+    artist = (info.get("artists") or [None])[0] or info.get("artist")
+    title = info.get("track")
+    if not (artist and title):
+        name = name_of(mpv.query)
+        if "://" in name or os.path.exists(name) or " - " not in name:
+            name = st.get("title") or name
+        guess_artist, guess_title = recommend.split_name(name, st.get("uploader"))
+        artist, title = artist or guess_artist, title or guess_title
+    return {"artist": artist, "title": title, "url": st.get("url") or info.get("webpage_url") or "",
+            "source": "you", "feats": None, "why": ""}
 
 
 def main():
@@ -1996,7 +1982,9 @@ def main():
         return False
 
     lib = Library(play)
-    auto, waiting = Autoplay(), False
+    taste = recommend.Taste(HERE)
+    auto, waiting = recommend.Autoplay(taste), False
+    lib.taste, lib.autoplay = taste, auto
     if opts.playlist:
         try:
             lib.queue = load_playlist(opts.playlist)
@@ -2028,6 +2016,8 @@ def main():
             lib.tick()
             provider = styles.choice["lyrics"]
             if mpv.proc is not None and not mpv.alive():  # song ended, not stopped by us
+                if not mpv.found:  # found is set while it is still searching
+                    taste.end("failed" if mpv.proc.returncode else "ended")
                 if mpv.proc.returncode:
                     lib.say(f"couldn't play: {name_of(mpv.query)}")
                 mpv.proc = None
@@ -2046,22 +2036,29 @@ def main():
                 st = {"loading": True, "title": "finding the next song"}
             else:
                 st = mpris.state()
-            if mpv.alive() and st:
-                auto.note(mpv.query, st.get("pos"), st.get("dur"))
+            if taste.active and taste.active["serial"] != mpv.serial:
+                taste.end("next")  # something else was started over it
+            if mpv.alive() and st and not st.get("loading"):
+                song = heard_song(mpv, st, auto.picks.get(mpv.query))
+                taste.listening(mpv.serial, song, st.get("pos"), st.get("dur"))
+                auto.why = song["why"]
+            if taste.problem:
+                lib.say(taste.problem)
+                taste.problem = ""
             if not styles.choice["autoplay"]:
                 lib.drop_auto()
                 auto.take()
-            elif (mpv.alive() or waiting) and not lib.queue:
-                auto.want(auto.song)
+            elif ((mpv.alive() and not st.get("loading")) or waiting) and not lib.queue:
+                auto.want()
                 if auto.problem:
                     waiting = False
                     lib.say(auto.problem)
                     auto.problem = ""
                 found = auto.take()
                 if found:
-                    lib.say(f"autoplay queued: {name_of(found)}")
-                    lib.queue.append(found)
-                    lib.auto = found
+                    lib.say(f"autoplay queued: {name_of(found['line'])} ({found['why']})")
+                    lib.queue.append(found["line"])
+                    lib.auto = found["line"]
                     if waiting:  # the last song ended before we had one
                         waiting = False
                         lib.next()
@@ -2147,6 +2144,9 @@ def main():
                 lib.next()
             elif data == "+":
                 lib.pick(lib.current)
+            elif data == "i":
+                lib.tab = 0
+                lib.open("taste")
             elif data in ("u", "p"):
                 lib.open("queue" if data == "u" else "lists")
             elif data == "t":
@@ -2154,6 +2154,7 @@ def main():
             elif data == "b":
                 styles.cycle("bars", BAR_STYLES)
             elif data == "s":
+                taste.end("stop")
                 waiting = False
                 mpv.stop()
             elif data in "[]":
@@ -2177,6 +2178,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        taste.end("quit")
         video.close()
         if picture:
             sys.stdout.write(picture.clear())
