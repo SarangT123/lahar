@@ -170,6 +170,7 @@ It uses extra data and CPU.
 stars, fireflies, bubbles, ripples or off. "Background image" set to `album art`
 shows the current cover, blurred and darkened ("Background brightness" adjusts
 it). It needs Pillow; without it you get a plain dark colour.
-Set it to `mood` for a soft wash that pulses on bass hits and turns warmer as
-the music gets louder and busier. It needs `cava` to hear the song.
+Set it to `generative` for art painted by the music: each hit blooms a soft
+shape, low notes on the left and high notes on the right, in the theme's colours.
+It needs `cava` to hear the song.
 Background video covers it when it is playing.

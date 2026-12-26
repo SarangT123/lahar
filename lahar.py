@@ -648,60 +648,64 @@ class Picture:
         return "".join(f"\x1b_Ga=d,d=I,i={7340 + n},q=2\x1b\\" for n in (1, 2))
 
 
-class Mood:
-    """A soft wash that pulses on the beat and warms as the music gets busier."""
+class Generative:
+    """Art painted by the music: every hit blooms a soft shape that drifts and fades.
+
+    Low notes land on the left and high notes on the right. Each song is seeded
+    by its name, so it lays out in its own way. Colours follow the theme.
+    """
 
     def __init__(self):
-        self.last, self.drift, self.pulse = time.monotonic(), 0.0, 0.0
-        self.bass, self.energy, self.rate, self.mood, self.hit = 0.0, 0.0, 0.0, 0.0, 0.0
+        self.song, self.rng = None, random.Random()
+        self.blooms, self.prev = [], [0.0] * 32
+        self.last, self.hit, self.usual = time.monotonic(), 0.0, 0.0
 
-    def listen(self, bands, playing):
+    def listen(self, song, bands, playing):
         now = time.monotonic()
         dt, self.last = min(0.1, now - self.last), now
-        bass = sum(bands[:6]) / 6 if playing else 0.0
-        energy = sum(bands) / len(bands) if playing else 0.0
-        self.pulse *= math.exp(-dt * 5)
-        self.rate *= math.exp(-dt / 4)  # beats per second, over a few seconds
-        # a beat is a jump in the bass above its recent level
-        if bass > self.bass * 1.25 + 0.04 and now - self.hit > 0.22:
-            self.pulse, self.hit = 1.0, now
-            self.rate += 1 / 4
-        self.bass += (bass - self.bass) * min(1, dt * 6)
-        self.energy += (energy - self.energy) * min(1, dt / 2)
-        busy = 0.5 * min(1, self.rate / 2.2) + 0.5 * max(0, min(1, (self.energy - 0.15) / 0.35))
-        self.mood += (busy - self.mood) * min(1, dt / 2)
-        self.drift += dt * (0.08 + 0.5 * self.mood)
+        if song != self.song:
+            self.song, self.blooms, self.hit = song, [], 0.0
+            self.rng = random.Random(song)
+        rise = [max(0, v - p) if playing else 0 for v, p in zip(bands, self.prev)]
+        self.prev = list(bands)
+        flux = sum(rise) / len(rise)
+        hit = flux > self.usual * 1.6 + 0.015 and now - self.hit > 0.18
+        self.usual += (flux - self.usual) * min(1, dt * 1.5)
+        for bloom in self.blooms:
+            bloom["age"] += dt if playing else dt / 4
+        self.blooms = [b for b in self.blooms if b["age"] < b["life"]]
+        if hit or now - self.hit > 1.8:  # quiet passages still get the odd one
+            band = rise.index(max(rise)) if hit else self.rng.randrange(len(bands))
+            self.hit, tone = now, band / (len(bands) - 1)
+            self.blooms = self.blooms[-13:] + [{
+                "x": 0.08 + 0.84 * tone + self.rng.uniform(-0.1, 0.1),
+                "y": self.rng.uniform(0.05, 0.95),
+                "dx": self.rng.uniform(-0.02, 0.02), "dy": self.rng.uniform(-0.035, 0.01),
+                "size": 0.16 + min(0.24, flux * 2) + 0.08 * (1 - tone),
+                "tone": tone, "age": 0.0, "life": self.rng.uniform(3.5, 6.0)}]
 
     def frame(self, size, dim):
-        """RGB bytes: calm is charcoal and slate, lively turns amber and plum."""
+        """RGB bytes of the blooms over a near-black tint of the theme."""
         w, h = size
-        t, m, beat = self.drift, self.mood, self.pulse
-        blend = lambda a, b: [p + (q - p) * m for p, q in zip(a, b)]
-        base = blend((40, 41, 47), (44, 30, 40))
-        washes = [(cx, cy, spread * (1 + 0.25 * beat), blend(calm, lively)) for cx, cy, spread, calm, lively in (
-            (0.22 + 0.12 * math.sin(t), 0.25 + 0.10 * math.cos(t * 1.3), 0.45,
-             (78, 70, 60), (104, 56, 30)),
-            (0.80 + 0.10 * math.cos(t * 0.8), 0.72 + 0.12 * math.sin(t * 1.1), 0.48,
-             (46, 60, 80), (78, 28, 66)),
-            (0.55 + 0.25 * math.sin(t * 0.6 + 2), 0.55 + 0.20 * math.cos(t * 0.9), 0.30,
-             (62, 62, 66), (88, 36, 42)))]
-        level = dim / 40 * (1 + 0.18 * beat)
-        out = bytearray()
-        for y in range(h):
-            v = y / h
-            for x in range(w):
-                u = x / w
-                r, g, b = base
-                for cx, cy, spread, tint in washes:
-                    k = 1 - ((u - cx) ** 2 + (v - cy) ** 2) / (spread * spread * 2)
+        base = mix(0.5, 0.11)
+        px = [list(map(float, base)) for _ in range(w * h)]
+        for b in self.blooms:
+            part = b["age"] / b["life"]
+            fade = min(1, b["age"] * 5) * (1 - part) ** 1.5 * 0.75
+            colour = mix(b["tone"], 0.55)  # kept deep, so the lyrics stand out
+            cx, cy = (b["x"] + b["dx"] * b["age"]) * w, (b["y"] + b["dy"] * b["age"]) * h
+            r = b["size"] * (0.7 + 0.9 * part) * h
+            for y in range(max(0, int(cy - r)), min(h, int(cy + r) + 1)):
+                for x in range(max(0, int(cx - r)), min(w, int(cx + r) + 1)):
+                    k = 1 - ((x - cx) ** 2 + (y - cy) ** 2) / (r * r)
                     if k > 0:
-                        k *= k
-                        r += (tint[0] - r) * k
-                        g += (tint[1] - g) * k
-                        b += (tint[2] - b) * k
-                out += bytes((min(255, int(r * level)), min(255, int(g * level)),
-                              min(255, int(b * level))))
-        return bytes(out)
+                        k *= k * fade
+                        p = px[y * w + x]
+                        p[0] += (colour[0] - p[0]) * k
+                        p[1] += (colour[1] - p[1]) * k
+                        p[2] += (colour[2] - p[2]) * k
+        level = dim / 40
+        return bytes(min(255, int(v * level)) for p in px for v in p)
 
 
 class Canvas:
@@ -1168,7 +1172,7 @@ MENU = (("theme", "Theme"), ("text", "Lyric style"), ("bars", "Spectrum"),
 
 
 def options(key):
-    tables = {"theme": THEMES, "effect": EFFECTS, "background": ("none", "album art", "mood"), "text": TEXT_STYLES, "bars": BAR_STYLES,
+    tables = {"theme": THEMES, "effect": EFFECTS, "background": ("none", "album art", "generative"), "text": TEXT_STYLES, "bars": BAR_STYLES,
               "video": ("off", "same upload", "music video"),
               "brightness": ("25%", "40%", "60%")}
     return list(tables[key]) if key in tables else [True, False]
@@ -1621,7 +1625,7 @@ def draw_menu(c, styles):
     draw_panel(c, "settings", rows, styles.row, ["↑↓ move   ←→ change   esc close"], swatch=True)
 
 
-def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, picture=None, covers=None, mood=None):
+def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, picture=None, covers=None, art=None):
     cols, rows = shutil.get_terminal_size()
     c = Canvas(cols, rows)
     use_inks(styles.choice["theme"])
@@ -1714,11 +1718,11 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
         url = (st or {}).get("art") or ""
         covers.fetch(url)
         frame = (covers.backdrop(url, size, dim), *size)
-    if not frame and mood and styles.choice["background"] == "mood":
-        mood.listen(bands, bool(st) and not st.get("paused", True))
+    if not frame and art and styles.choice["background"] == "generative":
+        art.listen((st or {}).get("title", ""), bands, bool(st) and not st.get("paused", True))
         # kitty smooths a tiny image up to full size, which keeps this cheap
         small = (64, max(2, 64 * rows * 2 // cols // 2 * 2)) if picture else size
-        frame = (mood.frame(small, dim), *small)
+        frame = (art.frame(small, dim), *small)
         size = small
     if picture:
         image = picture.draw(frame, cols, rows)
@@ -1778,7 +1782,7 @@ def main():
     old = termios.tcgetattr(fd)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
-    spectrum, video, mood = None, Video(), Mood()
+    spectrum, video, art = None, Video(), Generative()
     kitty = os.environ.get("KITTY_WINDOW_ID") or "kitty" in os.environ.get("TERM", "")
     picture = Picture() if kitty and not os.environ.get("TMUX") else None  # tmux eats images
     try:
@@ -1833,7 +1837,7 @@ def main():
             playing = bool(st) and not st.get("paused", True)
             covers.update(st.get("art") if st else "", (THEMES.get(styles.choice["theme"]) or [None])[0])
             render(st, lyr, offset, typing, spectrum.bands(playing), styles, lib, prompt,
-                   video, picture, covers, mood)
+                   video, picture, covers, art)
 
             if not select.select([fd], [], [], 0.03)[0]:
                 continue
