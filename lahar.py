@@ -306,21 +306,201 @@ class Preloader:
         self.query, self.proc, self.dir, self.step = None, None, None, None
 
 
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    """Write through a temporary file. Returns False if it couldn't."""
+    try:
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(path + ".tmp", path)
+        return True
+    except OSError:
+        return False
+
+
+LYRICS_LOCK = threading.Lock()
+
+
+def song_key(artist, title):
+    return f"{artist}|{title}".lower()
+
+
+def remember_lyrics(key, result):
+    """Keep lyrics that were found; use the kept ones when none can be fetched."""
+    path = os.path.join(HERE, "lyrics.json")
+    with LYRICS_LOCK:
+        kept = load_json(path, {})
+        if result[0]:
+            kept[key] = list(result)
+            save_json(path, kept)
+            return result
+        return tuple(kept[key]) if key in kept else result
+
+
+HELP = [("/", "search and play"), ("f", "search and choose"), ("a", "add to the queue"),
+        ("n", "next queued song"), ("r", "previous song"), ("space", "pause or resume"),
+        ("← →", "seek 5 seconds"), ("9  0", "volume down or up"), ("d", "download song"),
+        ("+", "add to a playlist"), ("u", "queue"), ("p", "playlists"), ("i", "taste profile"),
+        ("[  ]", "lyric timing (remembered)"), ("t", "text style"), ("b", "bar style"),
+        ("v", "centre view"), ("m", "simple or full view"), (",", "settings"),
+        ("s", "stop"), ("q", "quit")]
+
+
+class Downloader:
+    """Saves songs to ~/Music/lahar in the background."""
+
+    def __init__(self, folder=None):
+        self.folder = folder or os.path.join(os.path.expanduser("~"), "Music", "lahar")
+        self.jobs = {}  # queue line -> its search or download
+        self.index = load_json(os.path.join(self.folder, "saved.json"), {})
+
+    def key(self, line):
+        what, _ = split_song(line)
+        return what if "://" in what else clean(name_of(line)).lower()
+
+    def saved(self, line):
+        """The saved file's details, or None."""
+        entry = self.index.get(self.key(line))
+        return entry if entry and os.path.isfile(entry.get("path", "")) else None
+
+    def start(self, line, alias=""):
+        """Begin saving a queue line. Returns the message to show."""
+        what, _ = split_song(line)
+        name = clean(name_of(line))
+        if line in self.jobs:
+            return f"already downloading: {name}"
+        if self.saved(line):
+            return f"already saved: {name}"
+        if os.path.exists(what):
+            return f"already on your computer: {what}"
+        if not shutil.which("yt-dlp"):
+            return "downloading needs yt-dlp"
+        job = {"name": name, "alias": alias, "pct": ""}
+        try:
+            os.makedirs(self.folder, exist_ok=True)
+            fd, job["log"] = tempfile.mkstemp(prefix="lahar-", suffix=".log")
+            os.close(fd)
+            if needs_search(what):  # pick the same upload that playing would
+                job["found"] = tempfile.NamedTemporaryFile("r", suffix=".json", delete=False).name
+                with open(job["found"], "w") as out:
+                    job["proc"] = start_search(what, out)
+            else:
+                self.fetch(job, what)
+        except OSError as e:
+            self.forget(job)
+            return f"couldn't download: {e}"
+        self.jobs[line] = job
+        return f"downloading: {name}"
+
+    def fetch(self, job, target):
+        extra = ["--extract-audio", "--embed-metadata"] if shutil.which("ffmpeg") else []
+        with open(job["log"], "a") as out:
+            job["proc"] = subprocess.Popen(
+                ["yt-dlp", "--quiet", "--no-warnings", "--no-playlist", "-f", "bestaudio/best", *extra,
+                 "-P", self.folder, "-o", "%(title)s [%(id)s].%(ext)s", "--no-simulate",
+                 "--progress", "--newline", "--progress-template",
+                 "download:PROGRESS %(progress._percent_str)s",
+                 "--print", "after_move:SAVED %(.{filepath,title,webpage_url})j", "--", target],
+                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                start_new_session=True)
+
+    def read(self, job):
+        try:
+            with open(job["log"], errors="replace") as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def status(self):
+        return "   ".join(f"↓ {j['name'][:30]} {j['pct']}".rstrip() for j in self.jobs.values())
+
+    def tick(self):
+        """A message when a download finishes or fails, otherwise None."""
+        for line, job in list(self.jobs.items()):
+            if job["proc"].poll() is None:
+                if not job.get("found"):
+                    done = [l for l in self.read(job)[-5:] if l.startswith("PROGRESS ")]
+                    job["pct"] = done[-1][9:].strip() if done else job["pct"]
+                continue
+            if job.get("found"):
+                what, length = split_song(line)
+                hit = best_hit(job["found"], what, length)
+                os.unlink(job.pop("found"))
+                try:
+                    self.fetch(job, hit["url"] if hit else f"ytsearch1:{what}")
+                    continue
+                except OSError:
+                    pass
+            del self.jobs[line]
+            info = None
+            for text in self.read(job):
+                if text.startswith("SAVED "):
+                    try:
+                        info = json.loads(text[6:])
+                    except ValueError:
+                        pass
+            self.forget(job)
+            if job["proc"].returncode != 0 or not info or not info.get("filepath"):
+                return f"download failed: {job['name']}"
+            entry = {"path": info["filepath"], "title": info.get("title") or job["name"],
+                     "url": info.get("webpage_url") or ""}
+            for name in filter(None, (line, job["alias"], entry["url"] and f"x <{entry['url']}>")):
+                self.index[self.key(name)] = entry
+            save_json(os.path.join(self.folder, "saved.json"), self.index)
+            return f"saved: {entry['title']}"
+
+    def forget(self, job):
+        for name in ("log", "found"):
+            if job.get(name) and os.path.exists(job[name]):
+                os.unlink(job[name])
+
+    def close(self):
+        for job in self.jobs.values():
+            if job["proc"].poll() is None:
+                try:
+                    os.killpg(job["proc"].pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                job["proc"].wait()
+            self.forget(job)
+        self.jobs = {}
+
+
 class Mpv:
     def __init__(self):
         self.proc, self.query, self.info = None, "", None
         self.serial = 0  # counts songs, so a replay is a new play
         self.found, self.url, self.title = None, "", ""  # pending search results, video address
         self.sock = os.path.join(tempfile.gettempdir(), f"lahar-{os.getpid()}.sock")
+        self.volume = load_json(os.path.join(HERE, "volume.json"), {}).get("volume")
 
-    def play(self, query, info=None):
-        """info is a finished preload of this query, if there is one."""
+    def change_volume(self, step):
+        """Louder or quieter; remembered for later songs. Returns the new level."""
+        now = self.cmd("get_property", "volume")
+        now = now if now is not None else self.volume if self.volume is not None else 100
+        self.volume = max(0, min(130, round(now + step)))
+        self.cmd("set_property", "volume", self.volume)
+        save_json(os.path.join(HERE, "volume.json"), {"volume": self.volume})
+        return self.volume
+
+    def play(self, query, info=None, saved=None):
+        """info is a finished preload of this query, saved a downloaded copy of it."""
         self.stop()
         self.query, self.info = query, info
         self.serial += 1
         what, _ = split_song(query)
         name = name_of(query)
-        if info:
+        if saved:
+            self.start(saved["path"], saved.get("title") or name, saved.get("url"))
+        elif info:
             self.start(info["filepath"], info.get("title") or name, info.get("webpage_url"))
         elif needs_search(what):
             self.found = tempfile.NamedTemporaryFile("r", suffix=".json", delete=False).name
@@ -332,6 +512,8 @@ class Mpv:
     def start(self, target, title="", url=""):
         self.url, self.title = url or "", title
         extra = [f"--force-media-title={title}"] if title else []
+        if self.volume is not None:
+            extra.append(f"--volume={self.volume}")
         self.proc = subprocess.Popen(
             ["mpv", "--no-video", "--ytdl-format=bestaudio/best", "--no-terminal", f"--input-ipc-server={self.sock}", *extra, target],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -381,7 +563,7 @@ class Mpv:
             "paused": bool(self.cmd("get_property", "pause")),
             "query": self.query, "source": "mpv", "url": self.url,
             "art": youtube_thumb((self.info or {}).get("webpage_url"), meta.get("purl"),
-                                 self.cmd("get_property", "path")),
+                                 self.cmd("get_property", "path"), self.url),
         }
 
     def stop(self):
@@ -1443,6 +1625,8 @@ class Library:
 
     def __init__(self, play):
         self.play, self.queue = play, []
+        self.downloads = Downloader()
+        self.history = []  # what played before, newest last
         self.view, self.row = None, 0  # None, "queue", "lists", "songs" or "pick"
         self.name, self.songs = "", []  # the playlist open in "songs"
         self.current, self.pending, self.back = "", "", None  # for "pick"
@@ -1561,6 +1745,8 @@ class Library:
                 self.row = order.index(about)  # follow it to its new place
 
     def rows(self):
+        if self.view == "help":
+            return HELP
         if self.view == "taste":
             return self.taste_rows()
         if self.view == "results":
@@ -1645,7 +1831,7 @@ class Library:
         chosen = rows[self.row] if self.row < len(rows) else None
         enter = k in ("\r", "\n")
         doomed, self.doomed = self.doomed, None
-        if k in ("q", "\x1b") or k == {"queue": "u", "lists": "p", "taste": "i"}.get(self.view):
+        if k in ("q", "\x1b") or k == {"queue": "u", "lists": "p", "taste": "i", "help": "?"}.get(self.view):
             if self.view == "pick":
                 self.done_picking()
             elif self.view == "songs":
@@ -1657,6 +1843,8 @@ class Library:
             self.row -= 1
         elif k in ("\x1b[B", "j"):
             self.row += 1
+        elif self.view == "help":
+            pass
         elif self.view == "taste":
             self.taste_key(k, chosen, doomed)
         elif self.view == "pick":
@@ -1678,6 +1866,8 @@ class Library:
                 self.add([chosen], busy)
             elif chosen and k == "+":
                 self.pick(chosen)
+            elif chosen and k == "d":
+                self.say(self.downloads.start(chosen))
         elif self.view == "lists":
             if k == "i":
                 return "import"
@@ -1838,9 +2028,14 @@ def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
 
 def draw_library(c, lib):
     listed = [] if lib.view == "taste" else lib.rows()  # taste rows aren't song lines
-    songs = [(f"{n}. {show_song(song)}", "") for n, song in enumerate(listed, 1)]
+    songs = [] if lib.view == "help" else [
+        (f"{n}. {'✓ ' if lib.downloads.saved(song) else ''}{show_song(song)}", "")
+        for n, song in enumerate(listed, 1)]
     names = [(name, "") for name in playlist_names()]
-    if lib.view == "taste":
+    if lib.view == "help":
+        draw_panel(c, "keys", [(f"{k:<7}{what}", "") for k, what in HELP], lib.row,
+                   ["↑↓ scroll   esc close"])
+    elif lib.view == "taste":
         rows = [(label, value) for _, label, value in lib.rows()]
         tab = ("your taste", "artists", "history")[lib.tab]
         keys = ("P pause  w export  R erase all", "m more  v less  x forget  P pause",
@@ -1849,7 +2044,7 @@ def draw_library(c, lib):
                    "nothing recorded yet")
     elif lib.view == "results":
         draw_panel(c, "search results", songs, lib.row,
-                   ["enter play  a queue  + to playlist", "f search again  esc close"],
+                   ["enter play  a queue  + to playlist", "d download  f search again  esc close"],
                    "searching…" if lib.searching else "nothing found, press f to try again")
     elif lib.view == "queue":
         draw_panel(c, f"queue ({len(songs)})", songs, lib.row,
@@ -1958,6 +2153,8 @@ def draw_overlays(c, styles, lib, typing, prompt, hint, grey):
         c.text(0, styles.error[:cols], (240, 130, 130))
     elif time.monotonic() < lib.until:
         c.text(0, fit(lib.message, cols), mix(1))
+    elif lib.downloads.jobs:
+        c.text(0, fit(lib.downloads.status(), cols), mix(1))
     elif styles.choice["background"] == "pictures" and not picture_names():
         c.text(0, fit("no pictures yet: lahar --add-picture FILE", cols), grey)
     if typing is None:
@@ -2003,7 +2200,7 @@ def render_simple(st, lyr, offset, typing, styles, lib, prompt):
                 status += f" · offset {offset:+.1f}s"
             c.text(rows - 3, status, grey)
 
-    hint = "/ play  space pause  m full view  , settings  q quit" if styles.choice["hints"] else ""
+    hint = "? help  / play  space pause  d download  m full view  , settings  q quit" if styles.choice["hints"] else ""
     draw_overlays(c, styles, lib, typing, prompt, hint, grey)
     sys.stdout.write("\x1b[?2026h\x1b[H" + c.output() + "\x1b[?2026l")
     sys.stdout.flush()
@@ -2069,10 +2266,10 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
     hint = ""
     if styles.choice["hints"]:
         queued = f" ({len(lib.queue)})" if lib.queue else ""
-        hint = (f"/ play  f search  a add  + save  n next  u queue{queued}  p lists  i taste  "
+        hint = (f"? help  / play  f search  a add  + save  d download  n next  u queue{queued}  p lists  i taste  "
                 "space pause  m simple  , settings  q quit")
         if width(hint) > cols:
-            hint = "/ play  f search  u queue  m simple  , settings  q quit"
+            hint = "? help  / play  f search  d download  u queue  m simple  , settings  q quit"
     draw_overlays(c, styles, lib, typing, prompt, hint, grey)
 
     frame, image = None, ""
@@ -2163,11 +2360,25 @@ def main():
 
     loader = Preloader()
 
-    def play(q):
-        if shutil.which("mpv") and shutil.which("yt-dlp"):
-            mpv.play(q, loader.take(q))
+    def play(q, back=False):
+        saved = lib.downloads.saved(q)
+        if shutil.which("mpv") and (saved or shutil.which("yt-dlp")):
+            if not back and mpv.query and mpv.query != q:
+                lib.history = (lib.history + [mpv.query])[-50:]
+            mpv.play(q, None if saved else loader.take(q), saved)
             return True
         return False
+
+    def previous():
+        if not lib.history:
+            return lib.say("no previous song")
+        current, last = mpv.query, lib.history.pop()
+        taste.end("stop")  # going back is not a skip
+        if not play(last, back=True):
+            lib.history.append(last)
+            return lib.say("playing needs mpv and yt-dlp")
+        if current:
+            lib.queue.insert(0, current)
 
     lib = Library(play)
     taste = recommend.Taste(HERE)
@@ -2182,8 +2393,28 @@ def main():
         if not play(" ".join(opts.song) if opts.song else lib.queue.pop(0)):
             sys.exit("lahar: playing needs mpv and yt-dlp")
 
+    # bring back last time's queue: n plays it now, or it follows the current song
+    queue_file = os.path.join(HERE, "queue.json")
+    if not opts.playlist:
+        kept = [q for q in load_json(queue_file, []) if isinstance(q, str)]
+        if kept and kept[0] == mpv.query:  # asked for the song that was interrupted
+            kept = kept[1:]
+        lib.queue = kept
+        if kept:
+            lib.say(f"restored {len(kept)} queued songs, press n to play")
+    saved_queue = None
+    offsets_file = os.path.join(HERE, "offsets.json")
+    offsets = load_json(offsets_file, {})
+
+    def keep_queue():
+        nonlocal saved_queue
+        current = [mpv.query] if mpv.proc is not None else []
+        songs = current + [q for q in lib.queue if q != lib.auto]
+        if songs != saved_queue and save_json(queue_file, songs):
+            saved_queue = songs
+
     def fetch(key, *args):
-        cache[key] = find_lyrics(*args)
+        cache[key] = remember_lyrics(song_key(key[1], key[2]), find_lyrics(*args))
 
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
@@ -2205,6 +2436,9 @@ def main():
         while True:
             mpv.tick()
             lib.tick()
+            done = lib.downloads.tick()
+            if done:
+                lib.say(done)
             provider = styles.choice["lyrics"]
             if mpv.proc is not None and not mpv.alive():  # song ended, not stopped by us
                 if not mpv.found:  # found is set while it is still searching
@@ -2253,11 +2487,12 @@ def main():
                     if waiting:  # the last song ended before we had one
                         waiting = False
                         lib.next()
+            keep_queue()
             # once this song is going, get the next one ready
             if not styles.choice["preload"]:
                 loader.close()
             elif not (mpv.alive() and st.get("loading")):
-                loader.want(lib.queue[0] if lib.queue else None)
+                loader.want(lib.queue[0] if lib.queue and not lib.downloads.saved(lib.queue[0]) else None)
             upcoming = loader.ready()
             if upcoming:  # its lyrics and cover can be fetched early too
                 title = upcoming.get("title") or name_of(loader.query)
@@ -2271,7 +2506,7 @@ def main():
             if st and not st.get("loading"):
                 key = (provider, st["artist"], st["title"])
                 if key != last_key:
-                    last_key, offset = key, 0.0
+                    last_key, offset = key, offsets.get(song_key(*key[1:]), 0.0)
                 if key not in cache and (styles.choice["simple"] or styles.choice["view"] == "lyrics"):
                     cache[key] = None
                     artist = st["artist"]
@@ -2339,6 +2574,24 @@ def main():
                 prompt, typing = "search", ""
             elif data == "n":
                 lib.next()
+            elif data == "r":
+                previous()
+            elif data == "?":
+                lib.open("help")
+            elif data in ("9", "0"):
+                step = 5 if data == "0" else -5
+                if mpv.alive():
+                    lib.say(f"volume {mpv.change_volume(step)}%")
+                elif st and not st.get("loading"):
+                    subprocess.run(["playerctl", "-p", st["source"], "volume",
+                                    f"0.05{'+' if step > 0 else '-'}"], capture_output=True)
+            elif data == "d":
+                # the exact upload if we know it, otherwise search by name
+                song = (st or {}).get("url") or lib.current
+                if st and st.get("url") and lib.current:
+                    song = f"{clean(st['title'])} <{st['url']}>"
+                lib.say(lib.downloads.start(song, lib.current) if song and not (st or {}).get("loading")
+                        else "nothing to download yet")
             elif data == "+":
                 lib.pick(lib.current)
             elif data == "i":
@@ -2360,6 +2613,9 @@ def main():
                 mpv.stop()
             elif data in "[]":
                 offset += 0.25 if data == "]" else -0.25
+                if last_key:
+                    offsets[song_key(*last_key[1:])] = offset
+                    save_json(offsets_file, offsets)
             elif data == " ":
                 if mpv.alive():
                     mpv.cmd("cycle", "pause")
@@ -2379,12 +2635,14 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        keep_queue()
         taste.end("quit")
         video.close()
         if picture:
             sys.stdout.write(picture.clear() + cover_layer.clear())
         loader.close()
         lib.stop_search()
+        lib.downloads.close()
         mpv.stop()
         if spectrum:
             spectrum.close()

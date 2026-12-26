@@ -58,13 +58,17 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 | `a` | search and add a song to the queue |
 | `f` | search and choose from the results |
 | `n` | play the next queued song |
+| `r` | play the previous song |
+| `9`, `0` | volume down, up |
+| `?` | list all keys |
+| `d` | download the current song (or highlighted search result) to `~/Music/lahar` |
 | `+` | add the current song to a playlist |
 | `u` | show the queue |
 | `p` | show playlists |
 | `i` | show your taste profile |
 | `space` | pause or resume |
 | left, right | seek 5 seconds |
-| `[`, `]` | shift lyric timing by 0.25 s |
+| `[`, `]` | shift lyric timing by 0.25 s (remembered per song) |
 | `t` | next text style |
 | `b` | next bar style |
 | `v` | lyrics, circle or nothing in the centre |
@@ -72,6 +76,12 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 | `,` | settings menu (up/down to move, left/right to change, esc to close) |
 | `s` | stop playback started by lahar |
 | `q` | quit |
+
+## Downloads
+
+Press `d` to save a song to `~/Music/lahar`. Saved songs are marked `✓` in lists
+and play from the file. Lyrics are kept once they have been shown, so a song you
+have already played with lyrics still has them offline.
 
 ## Simple mode
 
@@ -166,8 +176,8 @@ spectrum, effect, progress bar and key hints in settings.
 
 Queued songs play one after another. While one plays, the next is downloaded to a
 temporary folder along with its lyrics, then deleted after use. Turn off
-"Preload next song" in settings to save data. The queue is not kept after you quit;
-press `w` in the queue view to save it as a playlist.
+"Preload next song" in settings to save data. The queue is kept when you quit; press `n`
+next time to carry on (`c` in the queue view clears it). Press `w` in the queue view to save it as a playlist.
 
 A playlist is a text file in `playlists/` with one `Artist - Title` per line.
 

@@ -5,3 +5,9 @@ taste-export.json
 __pycache__/
 backgrounds/*
 !backgrounds/.gitkeep
+queue.json
+offsets.json
+volume.json
+lyrics.json
+*.tmp
+history.json
