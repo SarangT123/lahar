@@ -1571,6 +1571,7 @@ class Styles:
     def __init__(self, text=None, bars=None, error="", theme=None):
         self.path = os.path.join(HERE, "state.json")
         self.choice, self.error = dict(DEFAULTS), error
+        self.row = None  # selected menu row, None while the menu is closed
         self.load(DEFAULT_STATE)
         self.load(self.path)  # your own settings win
         for key, value in (("text", text), ("bars", bars), ("theme", theme)):
