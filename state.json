@@ -1,1 +1,1 @@
-{"theme": "terminal", "text": "bounce", "bars": "skyline", "video": "off", "brightness": "40%", "background": "generative", "lyrics": "auto", "preload": true, "autoplay": true, "effect": "stars", "neighbours": true, "progress": true, "hints": true}
+{"theme": "terminal", "text": "wave", "bars": "bars", "video": "off", "brightness": "40%", "view": "lyrics", "background": "generative", "picture": "per song", "lyrics": "auto", "preload": true, "autoplay": true, "effect": "terrain", "neighbours": true, "progress": true, "hints": true}
