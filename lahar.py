@@ -1125,14 +1125,82 @@ class Canvas:
         return "\n".join(lines)
 
 
+def _pick_script_char(text):
+    """Pick the first non-ASCII letter (skipping punctuation like curly quotes)."""
+    for ch in text:
+        if ord(ch) > 127 and unicodedata.category(ch).startswith("L"):
+            return ch
+    return next((c for c in text if ord(c) > 127), "a")
+
+
+def _is_rtl(text):
+    """True if text contains Hebrew, Arabic, Syriac, or Thaana letters."""
+    return any("֐" <= ch <= "ࣿ" for ch in text)
+
+
+def _grapheme_chunks(word):
+    """Split a spaceless word into base-char + combining-mark clusters."""
+    chunks = []
+    for ch in word:
+        if chunks and unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            chunks[-1] += ch
+        else:
+            chunks.append(ch)
+    return chunks
+
+
 @functools.lru_cache(maxsize=64)
 def font_file(char):
-    try:
-        return subprocess.run(
-            ["fc-match", "-f", "%{file}", f"sans:bold:italic:charset={ord(char):x}"],
-            capture_output=True, text=True, timeout=1).stdout or None
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    """Find a font covering char without forcing italic on scripts that lack it."""
+    code = f"{ord(char):x}"
+    queries = (
+        f"sans:bold:italic:charset={code}" if ord(char) < 0x180 else f"sans:bold:charset={code}",
+        f"sans:charset={code}",
+    )
+    for query in queries:
+        try:
+            out = subprocess.run(
+                ["fc-match", "-f", "%{file}", query],
+                capture_output=True, text=True, timeout=1).stdout.strip()
+            if out:
+                return out
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return None
+
+
+def _wrap_for_font(text, font, max_w):
+    """Wrap on spaces when possible, falling back to cluster breaks for CJK/Thai."""
+    lines, cur = [], ""
+    for word in text.split():
+        trial = f"{cur} {word}".strip()
+        if not cur and font.getlength(word) > max_w:
+            part = ""
+            for g in _grapheme_chunks(word):
+                if part and font.getlength(part + g) > max_w:
+                    lines.append(part)
+                    part = g
+                else:
+                    part += g
+            cur = part
+        elif cur and font.getlength(trial) > max_w:
+            lines.append(cur)
+            if font.getlength(word) > max_w:
+                part = ""
+                for g in _grapheme_chunks(word):
+                    if part and font.getlength(part + g) > max_w:
+                        lines.append(part)
+                        part = g
+                    else:
+                        part += g
+                cur = part
+            else:
+                cur = word
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines or [text]
 
 
 @functools.lru_cache(maxsize=64)
@@ -1140,21 +1208,14 @@ def big_text(text, max_w, max_h, face=None, sizes=(30, 15, -2)):
     """Lay out text as lit dots. Returns (dots, width, height) or None."""
     if not ImageFont:
         return None
-    path = face or font_file(next((c for c in text if ord(c) > 127), "a"))
+    path = face or font_file(_pick_script_char(text))
     if not path:
         return None
+    rtl = _is_rtl(text)
     for size in range(*sizes):
         font = ImageFont.truetype(path, size)
-        lines, cur = [], ""
-        for word in text.split():
-            trial = f"{cur} {word}".strip()
-            if cur and font.getlength(trial) > max_w:
-                lines.append(cur)
-                cur = word
-            else:
-                cur = trial
-        lines.append(cur)
-        step = int(size * 1.2)
+        lines = _wrap_for_font(text, font, max_w)
+        step = int(size * 1.25)
         h = step * len(lines)
         if h <= max_h and all(font.getlength(l) <= max_w for l in lines):
             img = Image.new("L", (max_w, h))
@@ -1162,9 +1223,11 @@ def big_text(text, max_w, max_h, face=None, sizes=(30, 15, -2)):
             for n, line in enumerate(lines):
                 draw.text((max_w / 2, n * step + step / 2), line, 255, font=font, anchor="mm")
             px = img.load()
-            # order: line by line, left to right, so the sweep reads naturally
-            dots = [(x, y, (y // step + x / max_w) / len(lines))
-                    for y in range(h) for x in range(max_w) if px[x, y] > 110]
+            # line by line; sweep right-to-left for RTL scripts
+            dots = [
+                (x, y, (y // step + ((max_w - 1 - x) if rtl else x) / max_w) / len(lines))
+                for y in range(h) for x in range(max_w) if px[x, y] > 110
+            ]
             return dots, max_w, h
     return None
 

@@ -5,7 +5,7 @@ To add a preset, write the three parts and add a line to PRESETS.
 Lyrics only carry a time per line, so word timing is estimated from word length.
 Nothing flashes the whole screen.
 """
-import functools, math, subprocess, time, zlib
+import functools, math, subprocess, time, unicodedata, zlib
 
 try:
     from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps, ImageStat
@@ -181,12 +181,17 @@ def stamp(c, art, cx, cy, colour, move=None):
 @functools.lru_cache(maxsize=128)
 def face(style, char):
     """A font for the style that can draw this script."""
-    try:
-        return subprocess.run(
-            ["fc-match", "-f", "%{file}", f"{style}:charset={ord(char):x}"],
-            capture_output=True, text=True, timeout=1).stdout or None
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    code = f"{ord(char):x}"
+    for query in (f"{style}:charset={code}", f"sans:charset={code}"):
+        try:
+            out = subprocess.run(
+                ["fc-match", "-f", "%{file}", query],
+                capture_output=True, text=True, timeout=1).stdout.strip()
+            if out:
+                return out
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return None
 
 
 def setup(c, line, style):
@@ -195,7 +200,9 @@ def setup(c, line, style):
     if not text or text == "\u266a":
         c.text(line.mid, "\u266a", (255, 255, 255), True)
         return None
-    font = face(style, next((ch for ch in text if ord(ch) > 127), "a")) if Image else None
+    pick = next((ch for ch in text if ord(ch) > 127 and unicodedata.category(ch).startswith("L")),
+                next((ch for ch in text if ord(ch) > 127), "a"))
+    font = face(style, pick) if Image else None
     height = max(3, line.height - 4)
     if not font or c.cols < 20:  # no Pillow, or too small for big letters
         c.text(line.mid, text[:max(1, c.cols - 2)], (255, 255, 255), True)

@@ -1160,3 +1160,365 @@ def moon_sea(c, bands):
 @effect("ridges")
 def ridges(c, bands):
     _scene(c, "ridges", _paint_ridges, bands)
+
+
+# ---- 3D showcase effects --------------------------------------------
+
+SINGULARITY = {"stars": [], "disk": [], "angle": 0.0, "last": None}
+
+
+@effect("singularity")
+def singularity(c, bands):
+    """3D Gargantua-style black hole with Doppler-beamed accretion disk & lensed halo."""
+    now = time.monotonic()
+    dt = 0.0 if SINGULARITY["last"] is None else min(0.05, now - SINGULARITY["last"])
+    SINGULARITY["last"] = now
+
+    w, h = c.cols * 2, c.rows * 4
+    cx, cy = w / 2, h / 2
+
+    avg = sum(bands) / len(bands) if bands else 0.0
+    low = sum(bands[:max(1, len(bands) // 5)]) / max(1, len(bands) // 5) if bands else 0.0
+
+    if not SINGULARITY["stars"]:
+        rng = random.Random(42)
+        for _ in range(130):
+            SINGULARITY["stars"].append((
+                rng.uniform(0, math.tau),
+                rng.uniform(0.35, 1.35),
+                rng.uniform(0, math.tau),
+            ))
+
+    if not SINGULARITY["disk"]:
+        rng = random.Random(99)
+        for _ in range(2100):
+            u = rng.random() ** 1.55
+            r = 1.06 + u * 2.15
+            theta = rng.uniform(0, math.tau)
+            y_off = rng.gauss(0.0, 0.022 + 0.04 * u)
+            SINGULARITY["disk"].append((r, theta, y_off, u, 1.0 / (r ** 1.25)))
+
+    SINGULARITY["angle"] += dt * (0.65 + avg * 1.4 + low * 1.2)
+    rot = SINGULARITY["angle"]
+
+    unit = min(w, h) * 0.215
+    eh_r = unit * (0.98 + low * 0.07)
+    photon_r = eh_r * 1.03
+    tilt = 0.19
+    roll = -0.16
+    cos_r, sin_r = math.cos(roll), math.sin(roll)
+
+    c_hot = (255, 250, 232)
+    c_gold = (255, 198, 92)
+    c_amber = (242, 108, 32)
+    c_crimson = (145, 26, 22)
+    c_star = (175, 212, 255)
+
+    def place_rolled(dx, dy):
+        return int(cx + dx * cos_r - dy * sin_r), int(cy + dx * sin_r + dy * cos_r)
+
+    def disk_color(u, doppler, band_val, brightness):
+        beam = max(0.28, min(1.38, 0.78 + doppler * 0.52))
+        heat = max(0.0, min(1.0, (1.0 - u) * 0.76 + doppler * 0.26 + band_val * 0.30))
+        if heat > 0.66:
+            col = _lerp_rgb(c_gold, c_hot, (heat - 0.66) / 0.34)
+        elif heat > 0.32:
+            col = _lerp_rgb(c_amber, c_gold, (heat - 0.32) / 0.34)
+        else:
+            col = _lerp_rgb(c_crimson, c_amber, heat / 0.32)
+        glow = max(0.14, min(1.0, brightness * beam * (0.62 + avg * 0.52)))
+        return (int(col[0] * glow), int(col[1] * glow), int(col[2] * glow))
+
+    for ang, dist, twinkle in SINGULARITY["stars"]:
+        base_r = dist * min(w, h) * 0.58
+        lens_r = math.sqrt(base_r * base_r + (eh_r * 1.18) ** 2)
+        if lens_r < eh_r * 1.24:
+            continue
+        sx = int(cx + math.cos(ang) * lens_r)
+        sy = int(cy + math.sin(ang) * lens_r)
+        if 0 <= sx < w and 0 <= sy < h:
+            g = 0.26 + 0.38 * (0.5 + 0.5 * math.sin(now * 1.8 + twinkle))
+            c.dot(sx, sy, (int(c_star[0] * g), int(c_star[1] * g), int(c_star[2] * g)))
+
+    back_pts, front_pts = [], []
+    for r, theta0, y_off, u, speed in SINGULARITY["disk"]:
+        a = theta0 + rot * speed
+        band_val = level(bands, u)
+        spiral = math.sin(r * 6.5 - a * 2.0 + now * 2.4) * 0.03
+        x3 = r * math.cos(a)
+        z3 = r * math.sin(a)
+        y3 = y_off + spiral * (0.5 + band_val * 1.2)
+        doppler = -x3 / max(0.01, r)
+
+        if z3 > 0:
+            phi = math.acos(max(-1.0, min(1.0, x3 / r)))
+            arch_r = eh_r * (1.03 + u * (0.72 + band_val * 0.22))
+            lx = math.cos(phi) * arch_r
+            tx, ty = place_rolled(lx, -math.sin(phi) * arch_r * (0.94 + 0.06 * (1.0 - u)))
+            back_pts.append((tx, ty, disk_color(u, doppler * 0.9, band_val, 1.0 - u * 0.52)))
+            if u < 0.72:
+                bx, by = place_rolled(lx, math.sin(phi) * arch_r * (0.86 + 0.04 * (1.0 - u)))
+                back_pts.append((bx, by, disk_color(u, doppler * 0.78, band_val, 0.78 - u * 0.5)))
+
+        dx = x3 * unit
+        dy = (z3 * tilt - y3) * unit
+        if z3 > 0 and math.hypot(dx, dy) < eh_r * 1.02:
+            continue
+        sx, sy = place_rolled(dx, dy)
+        col = disk_color(u, doppler, band_val, 1.08 - u * 0.44)
+        (back_pts if z3 > 0 else front_pts).append((sx, sy, col))
+
+    for x, y, col in back_pts:
+        if 0 <= x < w and 0 <= y < h:
+            c.dot(x, y, col)
+
+    ring_steps = int(eh_r * 10)
+    for i in range(ring_steps):
+        ang = (i / ring_steps) * math.tau
+        doppler = -math.cos(ang)
+        pulse = 1.0 + 0.012 * math.sin(ang * 3.0 + now * 4.0) + low * 0.025
+        sx, sy = place_rolled(math.cos(ang) * photon_r * pulse, math.sin(ang) * photon_r * pulse)
+        if 0 <= sx < w and 0 <= sy < h:
+            c.dot(sx, sy, _lerp_rgb(c_amber, c_hot, 0.62 + doppler * 0.34, min(1.0, 0.88 + low * 0.3)))
+
+    for x, y, col in front_pts:
+        if 0 <= x < w and 0 <= y < h:
+            c.dot(x, y, col)
+
+
+GALAXY = {"pts": [], "angle": 0.0, "last": None}
+
+
+@effect("galaxy")
+def galaxy(c, bands):
+    """Tilted 3D logarithmic spiral galaxy with incandescent core and blue-violet arms."""
+    now = time.monotonic()
+    dt = 0.0 if GALAXY["last"] is None else min(0.05, now - GALAXY["last"])
+    GALAXY["last"] = now
+
+    w, h = c.cols * 2, c.rows * 4
+    cx, cy = w / 2, h / 2
+
+    avg = sum(bands) / len(bands) if bands else 0.0
+    low = sum(bands[:max(1, len(bands) // 5)]) / max(1, len(bands) // 5) if bands else 0.0
+
+    pts = GALAXY["pts"]
+    if not pts:
+        rng = random.Random(2026)
+        arms = 4
+        for i in range(2300):
+            if i < 420:
+                r = rng.random() ** 1.8 * 0.24
+                theta = rng.uniform(0, math.tau)
+                y = rng.gauss(0.0, 0.065 * (1.0 - r * 2.0))
+                kind = 0
+            elif i < 2080:
+                arm = i % arms
+                u = rng.random() ** 1.1
+                r = 0.14 + u * 0.96
+                spin = r * 4.4
+                spread = (0.14 + u * 0.28) * rng.gauss(0.0, 0.55)
+                theta = (arm / arms) * math.tau + spin + spread
+                y = rng.gauss(0.0, 0.032 * (1.0 - u * 0.55))
+                kind = 1
+            else:
+                r = rng.uniform(0.35, 1.18)
+                theta = rng.uniform(0, math.tau)
+                y = rng.gauss(0.0, 0.18)
+                kind = 2
+            pts.append((r, theta, y, kind, rng.uniform(0, math.tau)))
+
+    GALAXY["angle"] += dt * (0.24 + avg * 0.45)
+    rot = GALAXY["angle"]
+    scale = min(w, h) * (0.62 + low * 0.06)
+    tilt = 0.42
+    roll = -0.22
+    cr, sr = math.cos(roll), math.sin(roll)
+    dist = 3.2
+
+    c_core = (255, 248, 225)
+    c_gold = (255, 188, 105)
+    c_blue = (95, 168, 255)
+    c_violet = (155, 92, 245)
+
+    for r, theta0, y0, kind, phase in pts:
+        a = theta0 + rot * (1.0 / (0.35 + r * 0.85))
+        u = max(0.0, min(1.0, r / 1.1))
+        band_val = level(bands, u)
+        x3 = r * math.cos(a)
+        z3 = r * math.sin(a)
+        y3 = y0 + math.sin(r * 10.0 - now * 2.2) * band_val * 0.045
+
+        p = dist / (dist + z3 + 0.8)
+        dx = x3 * scale * p
+        dy = (z3 * tilt - y3) * scale * p
+        sx = int(cx + dx * cr - dy * sr)
+        sy = int(cy + dx * sr + dy * cr)
+        if not (0 <= sx < w and 0 <= sy < h):
+            continue
+
+        if kind == 0:
+            glow = min(1.0, (0.78 + low * 0.35) * (1.0 - r * 1.4))
+            col = _lerp_rgb(c_gold, c_core, max(0.0, 1.0 - r * 4.5), glow)
+        elif kind == 1:
+            twinkle = 0.82 + 0.18 * math.sin(now * 3.0 + phase)
+            glow = max(0.18, min(1.0, (1.05 - u * 0.52) * twinkle * (0.65 + avg * 0.45 + band_val * 0.25)))
+            if u < 0.38:
+                col = _lerp_rgb(c_gold, c_core, 1.0 - u / 0.38, glow)
+            elif u < 0.72:
+                col = _lerp_rgb(c_gold, c_blue, (u - 0.38) / 0.34, glow)
+            else:
+                col = _lerp_rgb(c_blue, c_violet, (u - 0.72) / 0.28, glow)
+        else:
+            glow = 0.22 + 0.22 * (0.5 + 0.5 * math.sin(now * 2.0 + phase))
+            col = (int(175 * glow), int(205 * glow), int(255 * glow))
+
+        c.dot(sx, sy, col)
+
+
+HOPF = {"ax": 1.05, "ay": 0.45, "phase": 0.0, "last": None}
+
+
+@effect("hopf")
+def hopf(c, bands):
+    """4D-to-3D stereographic Hopf fibration of linked braided Villarceau circles."""
+    now = time.monotonic()
+    dt = 0.0 if HOPF["last"] is None else min(0.05, now - HOPF["last"])
+    HOPF["last"] = now
+
+    w, h = c.cols * 2, c.rows * 4
+    cx, cy = w / 2, h / 2
+
+    avg = sum(bands) / len(bands) if bands else 0.0
+    low = sum(bands[:max(1, len(bands) // 5)]) / max(1, len(bands) // 5) if bands else 0.0
+
+    HOPF["ay"] += dt * (0.38 + avg * 0.85)
+    ax = HOPF["ax"] + 0.18 * math.sin(now * 0.4)
+    HOPF["phase"] += dt * (0.65 + low * 1.1)
+
+    say, cay = math.sin(HOPF["ay"]), math.cos(HOPF["ay"])
+    sax, cax = math.sin(ax), math.cos(ax)
+    scale = min(w, h) * (0.29 + low * 0.05)
+    dist = 4.4
+
+    layers = (
+        (0.72, 10, (255, 200, 85)),
+        (1.18, 12, (60, 240, 255)),
+    )
+    segs = 72
+
+    for li, (eta, n_fibers, base_col) in enumerate(layers):
+        band_val = level(bands, li * 0.5)
+        ce = math.cos(eta * 0.5)
+        se = math.sin(eta * 0.5)
+        for fi in range(n_fibers):
+            phi = (fi / n_fibers) * math.tau + HOPF["phase"] * (0.25 if li % 2 == 0 else -0.20)
+            col_fiber = _hsv_rgb((fi / n_fibers) * 0.9 + li * 0.18 + now * 0.06, 0.85, 1.0)
+            tint = _lerp_rgb(base_col, col_fiber, 0.65)
+            prev = None
+            for si in range(segs + 1):
+                xi = (si / segs) * math.tau
+                x1 = ce * math.cos(xi)
+                x2 = ce * math.sin(xi)
+                x3 = se * math.cos(phi + xi)
+                x4 = se * math.sin(phi + xi)
+
+                denom = max(0.42, 1.0 - x4 * 0.62)
+                x, y, z = x1 / denom, x2 / denom, x3 / denom
+                pulse = 1.0 + band_val * 0.10
+                x, y, z = x * pulse, y * pulse, z * pulse
+
+                tx, tz = x * cay + z * say, -x * say + z * cay
+                ty, tz = y * cax - tz * sax, y * sax + tz * cax
+
+                p = dist / (dist + tz + 1.0)
+                sx = int(cx + tx * scale * p)
+                sy = int(cy + ty * scale * p)
+                if 0 <= sx < w and 0 <= sy < h:
+                    depth = max(0.28, min(1.0, 1.0 - (tz + 2.1) / 4.2))
+                    glow = min(1.0, depth * (0.78 + avg * 0.42))
+                    col = (int(tint[0] * glow), int(tint[1] * glow), int(tint[2] * glow))
+                    c.dot(sx, sy, col)
+                    if prev is not None and abs(sx - prev[0]) + abs(sy - prev[1]) <= 8:
+                        mx, my = (sx + prev[0]) // 2, (sy + prev[1]) // 2
+                        c.dot(mx, my, col)
+                prev = (sx, sy)
+
+
+DIPOLE = {"rot": 0.28, "last": None}
+
+
+@effect("dipole")
+def dipole(c, bands):
+    """3D magnetic dipole field lines arching around a glowing pulsar sphere."""
+    now = time.monotonic()
+    dt = 0.0 if DIPOLE["last"] is None else min(0.05, now - DIPOLE["last"])
+    DIPOLE["last"] = now
+
+    w, h = c.cols * 2, c.rows * 4
+    cx, cy = w / 2, h / 2
+
+    avg = sum(bands) / len(bands) if bands else 0.0
+    low = sum(bands[:max(1, len(bands) // 5)]) / max(1, len(bands) // 5) if bands else 0.0
+    DIPOLE["rot"] += dt * (0.38 + avg * 0.85)
+
+    scale = min(w, h) * (0.24 + low * 0.03)
+    tilt = 0.22
+    ct, st = math.cos(tilt), math.sin(tilt)
+    roll = -0.32
+    cr, sr = math.cos(roll), math.sin(roll)
+    dist = 5.0
+
+    def project(x, y, z):
+        ry_x = x * math.cos(DIPOLE["rot"]) + z * math.sin(DIPOLE["rot"])
+        ry_z = -x * math.sin(DIPOLE["rot"]) + z * math.cos(DIPOLE["rot"])
+        tx, ty, tz = ry_x, y * ct - ry_z * st, y * st + ry_z * ct
+        rx = tx * cr - ty * sr
+        ry = tx * sr + ty * cr
+        p = dist / (dist + tz + 1.0)
+        return int(cx + rx * scale * p), int(cy + ry * scale * p), tz
+
+    c_field = (75, 175, 255)
+    c_aurora = (85, 255, 195)
+    c_pulse = (255, 248, 220)
+    c_core = (210, 232, 255)
+
+    sphere_r = 0.42
+    for lat_i in range(-2, 3):
+        lat = lat_i * 0.42
+        rr = sphere_r * math.cos(lat)
+        yy = sphere_r * math.sin(lat)
+        for s in range(36):
+            a = (s / 36) * math.tau
+            sx, sy, sz = project(rr * math.cos(a), yy, rr * math.sin(a))
+            if 0 <= sx < w and 0 <= sy < h:
+                depth = max(0.38, min(1.0, 1.0 - (sz + 1.0) / 2.2))
+                c.dot(sx, sy, (int(c_core[0] * depth), int(c_core[1] * depth), int(c_core[2] * depth)))
+
+    shells = ((1.45, 8), (2.25, 10))
+    for si, (L, n_az) in enumerate(shells):
+        band_val = level(bands, si * 0.45 + 0.15)
+        L_live = L * (1.0 + band_val * 0.12 + low * 0.08)
+        for fi in range(n_az):
+            phi = (fi / n_az) * math.tau
+            cphi, sphi = math.cos(phi), math.sin(phi)
+            steps = 76
+            for k in range(steps + 1):
+                u = k / steps
+                theta = 0.16 + u * (math.pi - 0.32)
+                st_h, ct_h = math.sin(theta), math.cos(theta)
+                r = L_live * st_h * st_h
+                if r < sphere_r * 0.95:
+                    continue
+                sx, sy, sz = project(r * st_h * cphi, r * ct_h, r * st_h * sphi)
+                if 0 <= sx < w and 0 <= sy < h:
+                    depth = max(0.28, min(1.0, 1.0 - (sz + 2.4) / 4.8))
+                    polar = max(0.0, abs(ct_h) - 0.45) / 0.55
+                    base = _lerp_rgb(c_field, c_aurora, polar * 0.9)
+                    wave = math.sin(u * 14.0 - now * (4.2 + si * 1.4) + fi * 1.7)
+                    if wave > 0.72:
+                        col = _lerp_rgb(base, c_pulse, (wave - 0.72) / 0.28, min(1.0, depth * 1.15))
+                    else:
+                        glow = depth * (0.58 + avg * 0.38)
+                        col = (int(base[0] * glow), int(base[1] * glow), int(base[2] * glow))
+                    c.dot(sx, sy, col)
