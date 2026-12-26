@@ -97,6 +97,29 @@ def score(hit, query, length, rank):
     return points
 
 
+AUDIO = (".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav", ".wma", ".aiff", ".webm")
+
+
+def local_songs(path):
+    """The music files at a path: the file itself, or everything under a folder."""
+    path = os.path.expanduser(path.strip().strip("'\""))  # dragged-in paths are quoted
+    if os.path.isfile(path):
+        return [os.path.abspath(path)] if path.lower().endswith(AUDIO) else []
+    if not path or not os.path.isdir(path):
+        return []
+    found = []
+    for folder, inside, files in os.walk(os.path.abspath(path)):
+        inside.sort()
+        found += [os.path.join(folder, f) for f in sorted(files) if f.lower().endswith(AUDIO)]
+    return found
+
+
+def label(line):
+    """How a queue line is listed: your own files by their file name."""
+    what = split_song(line)[0]
+    return os.path.splitext(os.path.basename(what))[0] if os.path.isfile(what) else show_song(line)
+
+
 def needs_search(query):
     return "://" not in query and not os.path.exists(query)
 
@@ -345,7 +368,8 @@ def remember_lyrics(key, result):
         return tuple(kept[key]) if key in kept else result
 
 
-HELP = [("/", "search and play"), ("f", "search and choose"), ("a", "add to the queue"),
+HELP = [("/", "search and play"), ("f", "search and choose"), ("o", "play your own files"),
+        ("a", "add to the queue"),
         ("n", "next queued song"), ("r", "previous song"), ("space", "pause or resume"),
         ("← →", "seek 5 seconds"), ("9  0", "volume down or up"), ("d", "download song"),
         ("+", "add to a playlist"), ("u", "queue"), ("p", "playlists"), ("i", "taste profile"),
@@ -569,7 +593,7 @@ class Mpv:
             return {"loading": True, "title": name_of(self.query)}
         meta = self.cmd("get_property", "metadata") or {}
         meta = {k.lower(): v for k, v in meta.items()}
-        return {
+        found = {
             # the title we set is steady; mpv can be slow to answer at first
             "title": self.title or self.cmd("get_property", "media-title") or name_of(self.query),
             "artist": "",  # YouTube 'artist' is often the uploader
@@ -581,6 +605,13 @@ class Mpv:
             "art": youtube_thumb((self.info or {}).get("webpage_url"), meta.get("purl"),
                                  self.cmd("get_property", "path"), self.url),
         }
+        what = split_song(self.query)[0]
+        if os.path.isfile(what):  # your own file: use its tags or name, never its path
+            stem = os.path.splitext(os.path.basename(what))[0]
+            artist, title = meta.get("artist", ""), meta.get("title") or stem
+            found.update(title=title, artist=artist,
+                         query=f"{artist} - {title}" if artist else stem)
+        return found
 
     def stop(self):
         if self.alive():
@@ -1495,13 +1526,23 @@ def options(key):
     return list(tables[key]) if key in tables else [True, False]
 
 
+# starting settings that ship with lahar; yours are saved in state.json
+DEFAULT_STATE = os.path.join(HERE, "state.default.json")
+
+
 class Styles:
     def __init__(self, text=None, bars=None, error="", theme=None):
         self.path = os.path.join(HERE, "state.json")
         self.choice, self.error = dict(DEFAULTS), error
-        self.row = None  # selected menu row, None while the menu is closed
+        self.load(DEFAULT_STATE)
+        self.load(self.path)  # your own settings win
+        for key, value in (("text", text), ("bars", bars), ("theme", theme)):
+            if value:
+                self.choice[key] = value
+
+    def load(self, path):
         try:
-            with open(self.path) as f:
+            with open(path, encoding="utf-8") as f:
                 saved = json.load(f)
             # ignore unknown keys and values, e.g. a style you have since removed
             self.choice.update({k: v for k, v in saved.items()
@@ -1510,9 +1551,6 @@ class Styles:
                 self.choice["effect"] = "off"
         except (OSError, ValueError, TypeError, AttributeError):
             pass
-        for key, value in (("text", text), ("bars", bars), ("theme", theme)):
-            if value:
-                self.choice[key] = value
 
     def save(self):
         try:
@@ -1530,6 +1568,7 @@ class Styles:
 
     def reset(self):
         self.choice, self.error = dict(DEFAULTS), ""
+        self.load(DEFAULT_STATE)
         self.save()
 
     def key(self, k):
@@ -1806,10 +1845,21 @@ class Library:
 
     def download(self, line, alias=""):
         """Start a download, or return the confirmation prompt that has to come first."""
-        if not self.agreed:
+        if not self.agreed and not os.path.exists(split_song(line)[0]):
             self.wanted = (line, alias)
             return AGREE
         self.say(self.downloads.start(line, alias))
+
+    def open_music(self, path):
+        """Play a file or folder of your own now; the rest goes to the front of the queue."""
+        songs = local_songs(path)
+        if not songs:
+            return self.say("no music files found there")
+        self.drop_auto()
+        if not self.play(songs[0]):
+            return self.say("playing your files needs mpv")
+        self.queue[:0] = songs[1:]
+        self.say(f"playing {len(songs)} of your songs")
 
     def submit(self, prompt, text, busy):
         """Act on a finished text prompt."""
@@ -1822,6 +1872,8 @@ class Library:
                     self.download(*self.wanted)
                 else:
                     self.say("not downloaded: type I ACCEPT to agree")
+            elif prompt == "file or folder":
+                self.open_music(text)
             elif prompt == "search":
                 self.search(text)
             elif prompt == "play":
@@ -2059,7 +2111,7 @@ def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
 def draw_library(c, lib):
     listed = [] if lib.view == "taste" else lib.rows()  # taste rows aren't song lines
     songs = [] if lib.view == "help" else [
-        (f"{n}. {'✓ ' if lib.downloads.saved(song) else ''}{show_song(song)}", "")
+        (f"{n}. {'✓ ' if lib.downloads.saved(song) else ''}{label(song)}", "")
         for n, song in enumerate(listed, 1)]
     names = [(name, "") for name in playlist_names()]
     if lib.view == "help":
@@ -2299,7 +2351,7 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
     hint = ""
     if styles.choice["hints"]:
         queued = f" ({len(lib.queue)})" if lib.queue else ""
-        hint = (f"? help  / play  f search  a add  + save  d download  n next  u queue{queued}  p lists  i taste  "
+        hint = (f"? help  / play  f search  o my files  a add  + save  d download  n next  u queue{queued}  p lists  i taste  "
                 "space pause  m simple  , settings  q quit")
         if width(hint) > cols:
             hint = "? help  / play  f search  d download  u queue  m simple  , settings  q quit"
@@ -2395,7 +2447,8 @@ def main():
 
     def play(q, back=False):
         saved = lib.downloads.saved(q)
-        if shutil.which("mpv") and (saved or shutil.which("yt-dlp")):
+        local = os.path.isfile(split_song(q)[0])
+        if shutil.which("mpv") and (saved or local or shutil.which("yt-dlp")):
             if not back and mpv.query and mpv.query != q:
                 lib.history = (lib.history + [mpv.query])[-50:]
             mpv.play(q, None if saved else loader.take(q), saved)
@@ -2422,13 +2475,20 @@ def main():
             lib.queue = load_playlist(opts.playlist)
         except (OSError, ValueError) as e:
             sys.exit(f"lahar: can't open playlist: {e}")
+    own = []
+    if opts.song and all(os.path.exists(a) for a in opts.song) \
+            and any(os.path.isdir(a) or os.sep in a or a.lower().endswith(AUDIO) for a in opts.song):
+        own = [song for a in opts.song for song in local_songs(a)]
+        if not own:
+            sys.exit("lahar: no music files found there")
+        opts.song, lib.queue = [], own + lib.queue
     if opts.song or lib.queue:
         if not play(" ".join(opts.song) if opts.song else lib.queue.pop(0)):
             sys.exit("lahar: playing needs mpv and yt-dlp")
 
     # bring back last time's queue: n plays it now, or it follows the current song
     queue_file = os.path.join(HERE, "queue.json")
-    if not opts.playlist:
+    if not opts.playlist and not own:
         kept = [q for q in load_json(queue_file, []) if isinstance(q, str)]
         if kept and kept[0] == mpv.query:  # asked for the song that was interrupted
             kept = kept[1:]
@@ -2605,6 +2665,8 @@ def main():
                 prompt, typing = "play" if data == "/" else "add", ""
             elif data == "f":
                 prompt, typing = "search", ""
+            elif data == "o":
+                prompt, typing = "file or folder", ""
             elif data == "n":
                 lib.next()
             elif data == "r":

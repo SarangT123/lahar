@@ -1,0 +1,18 @@
+{
+  "theme": "cover",
+  "text": "yatra",
+  "bars": "silk",
+  "video": "off",
+  "brightness": "40%",
+  "view": "lyrics",
+  "background": "none",
+  "picture": "per song",
+  "lyrics": "auto",
+  "preload": false,
+  "autoplay": false,
+  "effect": "motes",
+  "neighbours": true,
+  "progress": true,
+  "hints": true,
+  "simple": false
+}

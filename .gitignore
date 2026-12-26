@@ -23,3 +23,6 @@ history.json
 *.mp4
 *.lrc
 saved.json
+
+# your own settings
+state.json

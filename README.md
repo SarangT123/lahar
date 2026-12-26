@@ -35,7 +35,8 @@ Everything stays in one folder:
       README.md
       fonts/        Yatra One, the logo typeface (OFL.txt is its licence)
       logo.svg      the logo
-      state.json    your settings, saved when you change them
+      state.default.json  starting settings
+      state.json    your settings, saved when you change them (not in git)
 
 From inside it:
 
@@ -51,12 +52,14 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 
     lahar                      # follow whatever is playing
     lahar artist song name   # search YouTube, play, show lyrics
+    lahar ~/Music            # play your own files (a folder or files)
 
 | Key | Action |
 |---|---|
 | `/` | search and play a song |
 | `a` | search and add a song to the queue |
 | `f` | search and choose from the results |
+| `o` | play your own file or folder |
 | `n` | play the next queued song |
 | `r` | play the previous song |
 | `9`, `0` | volume down, up |
@@ -84,6 +87,12 @@ shows a notice and asks you to type `I ACCEPT` to confirm that you have the righ
 to save what you download and are responsible for how you use it. Saved songs are marked `✓` in lists
 and play from the file. Lyrics are kept once they have been shown, so a song you
 have already played with lyrics still has them offline.
+
+## Your own music
+
+Press `o` and type or drag in a file or folder, or pass it on the command line.
+This needs only `mpv`, not `yt-dlp`. Lyrics are looked up online using the
+file's artist and title tags, or its file name.
 
 ## Simple mode
 
@@ -142,7 +151,7 @@ other people's files before using them.
 - **Lyrics early or late:** nudge with `[` and `]`.
 - **No lyrics:** they come from [LRCLIB](https://lrclib.net), which may not
   have the track.
-- **No cover colours:** local files played through lahar are not supported yet.
+- **No cover colours:** your own files don't show cover art yet.
 
 ## Themes
 
