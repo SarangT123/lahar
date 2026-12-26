@@ -181,3 +181,10 @@ Background video covers it when it is playing.
 "Lyrics from" in settings picks `auto` (default: tries the others in turn),
 `lrclib`, `netease` (unofficial, may stop working) or the video's `captions`.
 Changing it reloads the current song's lyrics.
+
+## Autoplay
+
+Turn on "Autoplay new songs" in settings. When nothing is queued, lahar picks a
+song you have not heard from related artists (using Deezer's catalogue) and puts
+it in the queue. Songs you add go ahead of it. Skipping an artist in the first
+30 seconds makes them less likely. History is kept in `history.json`.

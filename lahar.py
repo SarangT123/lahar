@@ -1221,12 +1221,12 @@ def load_user_styles():
 
 
 DEFAULTS = {"theme": "cover", "text": "yatra", "bars": "silk",
-            "video": "off", "brightness": "40%", "background": "none", "lyrics": "auto", "preload": True, "effect": "motes", "neighbours": True, "progress": True, "hints": True}
+            "video": "off", "brightness": "40%", "background": "none", "lyrics": "auto", "preload": True, "autoplay": False, "effect": "motes", "neighbours": True, "progress": True, "hints": True}
 MENU = (("theme", "Theme"), ("text", "Lyric style"), ("bars", "Spectrum"),
         ("lyrics", "Lyrics from"),
         ("effect", "Effect"), ("background", "Background image"),
         ("video", "Background video"), ("brightness", "Background brightness"),
-        ("preload", "Preload next song"), ("neighbours", "Previous / next line"),
+        ("preload", "Preload next song"), ("autoplay", "Autoplay new songs"), ("neighbours", "Previous / next line"),
         ("progress", "Progress bar"), ("hints", "Key hints"), (None, "Reset to defaults"))
 
 
@@ -1378,6 +1378,107 @@ def import_playlist(path, name=None):
     return name, len(songs)
 
 
+# ---- autoplay: discover new songs ---------------------------------------
+# Deezer (no key needed) says which artists are related and what their top songs
+# are; the choosing is done here. It remembers what you heard and skipped.
+def deezer(path, **params):
+    url = f"https://api.deezer.com/{path}?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "lahar/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r).get("data") or []
+
+
+def song_key(name):
+    """Title only, so another upload of a song you heard counts as heard."""
+    title = name_of(name).split(" - ", 1)[-1]
+    return " ".join(re.sub(r"[(\[].*?[)\]]", " ", title.lower()).split())
+
+
+def seed_artist(seed):
+    hits = deezer("search", q=clean(name_of(seed)), limit=1)
+    return hits[0]["artist"] if hits else None
+
+
+def discover(seed, heard, skips, rng=random):
+    """A new "Artist - Title [m:ss]" related to the seed, or None."""
+    artist = seed_artist(seed) if seed else None
+    for _ in range(5):
+        if artist:
+            near = [a for a in deezer(f"artist/{artist['id']}/related", limit=15)
+                    if skips.get(a["name"], 0) < 3]
+            roll = rng.random()  # mostly neighbours, sometimes further out
+            pick = artist if roll < 0.15 or not near else rng.choice(near)
+            if roll > 0.85 and near:
+                pick = rng.choice(deezer(f"artist/{pick['id']}/related", limit=10) or near)
+            if skips.get(pick["name"], 0) >= 3:
+                continue  # you keep skipping them
+            tracks = deezer(f"artist/{pick['id']}/top", limit=25)
+        else:  # nothing to go on yet: today's chart
+            tracks = deezer("chart/0/tracks", limit=50)
+        fresh = [t for t in tracks if song_key(t["title"]) not in heard
+                 and skips.get(t["artist"]["name"], 0) < 3]
+        if fresh:
+            # better known songs a bit more often; skipped artists less
+            weights = [(len(fresh) - i) ** 0.5 / (1 + skips.get(t["artist"]["name"], 0))
+                       for i, t in enumerate(fresh)]
+            t = rng.choices(fresh, weights)[0]
+            sec = t.get("duration") or 0
+            return f"{t['artist']['name']} - {t['title']} [{sec // 60}:{sec % 60:02d}]"
+    return None
+
+
+class Autoplay:
+    def __init__(self):
+        self.path = os.path.join(HERE, "history.json")
+        self.heard, self.skips = [], {}
+        self.found, self.busy, self.after = None, False, 0
+        self.song, self.pos, self.dur = "", 0, 0
+        try:
+            with open(self.path) as f:
+                saved = json.load(f)
+            self.heard, self.skips = list(saved["heard"]), dict(saved["skips"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def note(self, song, pos, dur):
+        """Call while mpv plays: remembers songs, and skips in the first 30 s."""
+        if song != self.song:
+            if self.song:
+                artist = name_of(self.song).split(" - ")[0]
+                if self.dur > 60 and self.pos < 30:
+                    self.skips[artist] = self.skips.get(artist, 0) + 1
+                elif self.pos >= 30 and artist in self.skips:
+                    self.skips[artist] -= 1  # you listened, so forgive a little
+            self.song, self.pos, self.dur = song, 0, 0
+            self.heard = (self.heard + [song_key(song)])[-500:]
+            try:
+                with open(self.path, "w") as f:
+                    json.dump({"heard": self.heard, "skips": self.skips}, f)
+            except OSError:
+                pass
+        self.pos, self.dur = pos or self.pos, dur or self.dur
+
+    def want(self, seed):
+        """Look for the next song in the background."""
+        if self.busy or self.found or time.monotonic() < self.after:
+            return
+        self.busy = True
+
+        def work():
+            try:
+                self.found = discover(seed, set(self.heard), dict(self.skips))
+            except Exception:
+                pass
+            if not self.found:
+                self.after = time.monotonic() + 30  # don't hammer a failing service
+            self.busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def take(self):
+        found, self.found = self.found, None
+        return found
+
+
 class Library:
     """The queue, the list panels, and short status messages."""
 
@@ -1388,6 +1489,7 @@ class Library:
         self.current, self.pending, self.back = "", "", None  # for "pick"
         self.doomed = None  # playlist waiting for a second x
         self.hits, self.searching, self.found = [], None, ""
+        self.auto = None  # the queue line autoplay put there
         self.message, self.until = "", 0
 
     def say(self, message):
@@ -1403,7 +1505,13 @@ class Library:
             return self.say("playing needs mpv and yt-dlp")
         self.queue.pop(0)
 
+    def drop_auto(self):
+        if self.auto in self.queue:
+            self.queue.remove(self.auto)
+        self.auto = None
+
     def add(self, songs, busy):
+        self.drop_auto()
         self.queue += songs
         if not busy:
             self.next()
@@ -1885,6 +1993,7 @@ def main():
         return False
 
     lib = Library(play)
+    auto, waiting = Autoplay(), False
     if opts.playlist:
         try:
             lib.queue = load_playlist(opts.playlist)
@@ -1919,9 +2028,26 @@ def main():
                 if mpv.proc.returncode:
                     lib.say(f"couldn't play: {name_of(mpv.query)}")
                 mpv.proc = None
+                waiting = True
                 if lib.queue:
                     lib.next()
+            if mpv.alive():
+                waiting = False
             st = mpv.state() if mpv.alive() else mpris.state()
+            if mpv.alive() and st:
+                auto.note(mpv.query, st.get("pos"), st.get("dur"))
+            if not styles.choice["autoplay"]:
+                lib.drop_auto()
+                auto.take()
+            elif (mpv.alive() or waiting) and not lib.queue:
+                auto.want(auto.song)
+                found = auto.take()
+                if found:
+                    lib.queue.append(found)
+                    lib.auto = found
+                    if waiting:  # the last song ended before we had one
+                        waiting = False
+                        lib.next()
             # once this song is going, get the next one ready
             if not styles.choice["preload"]:
                 loader.close()
