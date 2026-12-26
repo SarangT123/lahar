@@ -219,6 +219,14 @@ searches for the music video instead, which may not line up with the audio.
 kitty shows a full image behind the text; other terminals show coloured cells.
 It uses extra data and CPU.
 
+## DJ mode
+
+Off by default; turn on "DJ mode" in settings (`,`). At a song's most intense parts, lahar adds fireworks, streaks, a glowing frame
+and taller bars. For files on your computer it reads the audio first (needs
+`ffmpeg`), so the effects land on time. For streams and other players it reacts as the
+music gets louder, which needs `cava`. Leave it off if you'd rather not
+have fast movement.
+
 ## Effects and background image
 
 "Effect" in settings picks what drifts behind the text: motes, rain, snow,

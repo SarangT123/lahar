@@ -14,5 +14,6 @@
   "neighbours": true,
   "progress": true,
   "hints": true,
-  "simple": false
+  "simple": false,
+  "dj": false
 }
