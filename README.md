@@ -2,8 +2,8 @@
 
 # lahar
 
-Synced lyrics in your terminal: large Braille lettering, a spectrum, and
-colours taken from the song's cover. Inspired by
+A lyrics visualiser for your terminal: synced lyrics in large Braille lettering,
+a spectrum, and colours taken from the song's cover. Inspired by
 [brume](https://github.com/PzN2s/brume).
 
 ## Requirements
@@ -79,7 +79,9 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 
 ## Downloads
 
-Press `d` to save a song to `~/Music/lahar`. Saved songs are marked `✓` in lists
+Press `d` to save a song to `~/Music/lahar`. The first time in each run, lahar
+shows a notice and asks you to type `I ACCEPT` to confirm that you have the right
+to save what you download and are responsible for how you use it. Saved songs are marked `✓` in lists
 and play from the file. Lyrics are kept once they have been shown, so a song you
 have already played with lyrics still has them offline.
 
@@ -221,8 +223,9 @@ Background video covers it when it is playing.
 
 ## Lyrics provider
 
-"Lyrics from" in settings picks `auto` (default: tries the others in turn),
-`lrclib`, `netease` (unofficial, may stop working) or the video's `captions`.
+"Lyrics from" in settings picks `auto` (default: tries LRCLIB and the
+video's captions), `lrclib`, `netease` (unofficial, may stop working, and only
+used if you choose it) or the video's `captions`.
 Changing it reloads the current song's lyrics.
 
 ## Autoplay
@@ -252,3 +255,11 @@ Press `i` to see what it knows. Left and right switch between the three pages.
 
 A skip means you moved on within the first 30 seconds. A song counts as finished
 at 80%. Stopping or quitting part way is not counted against it.
+
+## Legal
+
+lahar is not affiliated with or endorsed by YouTube, Google, NetEase or LRCLIB.
+Songs, lyrics, artwork and videos belong to their owners. You are responsible for
+following the terms of the services you use and the copyright law where you live.
+Only download content you own, that is openly licensed, or that you have
+permission to save. The software comes with no warranty; see [LICENSE](LICENSE).

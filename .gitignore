@@ -11,3 +11,15 @@ volume.json
 lyrics.json
 *.tmp
 history.json
+
+# never commit songs or lyrics
+*.mp3
+*.m4a
+*.opus
+*.ogg
+*.flac
+*.wav
+*.webm
+*.mp4
+*.lrc
+saved.json

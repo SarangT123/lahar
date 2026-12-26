@@ -218,7 +218,7 @@ def find_lyrics(artist, title, duration, query="", url="", info=None, provider="
         lines = captions(info)  # timed to this very video
         if len(lines) > 3:
             return lines, True, "using the video's captions"
-    if provider == "netease" or (provider == "auto" and not far):
+    if provider == "netease":  # unofficial, so opt-in only
         track = info.get("track") or ""
         name = f"{who} {clean(track)}" if track and who else clean(f"{artist} {title}".strip())
         try:
@@ -352,6 +352,22 @@ HELP = [("/", "search and play"), ("f", "search and choose"), ("a", "add to the 
         ("[  ]", "lyric timing (remembered)"), ("t", "text style"), ("b", "bar style"),
         ("v", "centre view"), ("m", "simple or full view"), (",", "settings"),
         ("s", "stop"), ("q", "quit")]
+
+
+# shown and accepted once per run, before the first download
+AGREE = "type I ACCEPT"
+NOTICE = ("Only save content that you own, that is",
+          "openly licensed, or that you have permission",
+          "to download. Some services, including",
+          "YouTube, restrict downloading in their terms.",
+          "",
+          "By typing I ACCEPT you confirm that you have",
+          "the right to save what you download, and that",
+          "you are responsible for how you use it.")
+
+
+def agreed_to(text):
+    return " ".join(text.lower().split()).rstrip(".") == "i accept"
 
 
 class Downloader:
@@ -1626,6 +1642,7 @@ class Library:
     def __init__(self, play):
         self.play, self.queue = play, []
         self.downloads = Downloader()
+        self.agreed, self.wanted = False, None  # download confirmation
         self.history = []  # what played before, newest last
         self.view, self.row = None, 0  # None, "queue", "lists", "songs" or "pick"
         self.name, self.songs = "", []  # the playlist open in "songs"
@@ -1787,12 +1804,25 @@ class Library:
             self.songs = songs + [song]
         self.say(f"added to '{name}'")
 
+    def download(self, line, alias=""):
+        """Start a download, or return the confirmation prompt that has to come first."""
+        if not self.agreed:
+            self.wanted = (line, alias)
+            return AGREE
+        self.say(self.downloads.start(line, alias))
+
     def submit(self, prompt, text, busy):
         """Act on a finished text prompt."""
         if not text:
             return
         try:
-            if prompt == "search":
+            if prompt == AGREE:
+                if agreed_to(text):
+                    self.agreed = True
+                    self.download(*self.wanted)
+                else:
+                    self.say("not downloaded: type I ACCEPT to agree")
+            elif prompt == "search":
                 self.search(text)
             elif prompt == "play":
                 if not self.play(text):
@@ -1867,7 +1897,7 @@ class Library:
             elif chosen and k == "+":
                 self.pick(chosen)
             elif chosen and k == "d":
-                self.say(self.downloads.start(chosen))
+                return self.download(chosen)
         elif self.view == "lists":
             if k == "i":
                 return "import"
@@ -2157,6 +2187,9 @@ def draw_overlays(c, styles, lib, typing, prompt, hint, grey):
         c.text(0, fit(lib.downloads.status(), cols), mix(1))
     elif styles.choice["background"] == "pictures" and not picture_names():
         c.text(0, fit("no pictures yet: lahar --add-picture FILE", cols), grey)
+    if typing is not None and prompt == AGREE:
+        draw_panel(c, "before you download", [(line, "") for line in NOTICE], -1,
+                   ["enter confirm   esc cancel"])
     if typing is None:
         if hint:
             c.text(rows - 1, fit(hint, cols), grey)
@@ -2590,8 +2623,12 @@ def main():
                 song = (st or {}).get("url") or lib.current
                 if st and st.get("url") and lib.current:
                     song = f"{clean(st['title'])} <{st['url']}>"
-                lib.say(lib.downloads.start(song, lib.current) if song and not (st or {}).get("loading")
-                        else "nothing to download yet")
+                if not song or (st or {}).get("loading"):
+                    lib.say("nothing to download yet")
+                else:
+                    wanted = lib.download(song, lib.current)
+                    if wanted:
+                        prompt, typing = wanted, ""
             elif data == "+":
                 lib.pick(lib.current)
             elif data == "i":
