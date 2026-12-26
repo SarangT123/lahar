@@ -163,3 +163,13 @@ are hearing; plain audio uploads only have a still cover there. `music video`
 searches for the music video instead, which may not line up with the audio.
 kitty shows a full image behind the text; other terminals show coloured cells.
 It uses extra data and CPU.
+
+## Effects and background image
+
+"Effect" in settings picks what drifts behind the text: motes, rain, snow,
+stars, fireflies, bubbles, ripples or off. "Background image" set to `album art`
+shows the current cover, blurred and darkened ("Background brightness" adjusts
+it). It needs Pillow; without it you get a plain dark colour.
+Set it to `mood` for a soft wash that pulses on bass hits and turns warmer as
+the music gets louder and busier. It needs `cava` to hear the song.
+Background video covers it when it is playing.

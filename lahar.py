@@ -457,12 +457,18 @@ def palette_from(img):
 class Covers:
     def __init__(self):
         self.base, self.cache = list(THEME), {}
+        self.images, self.made = {}, (None, None)  # covers, last backdrop
 
     def load(self, url):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "lahar/1.0"})
             with urllib.request.urlopen(req, timeout=10) as r:  # also handles file://
-                self.cache[url] = palette_from(Image.open(io.BytesIO(r.read())))
+                img = Image.open(io.BytesIO(r.read())).convert("RGB")
+            if "ytimg.com" in url and img.width * 3 == img.height * 4:
+                bar = img.height // 8  # YouTube pads wide thumbnails with black
+                img = img.crop((0, bar, img.width, img.height - bar))
+            self.images[url] = img
+            self.cache[url] = palette_from(img)
         except Exception:
             pass  # keep the theme colours
 
@@ -471,6 +477,27 @@ class Covers:
         if url and Image and url not in self.cache:
             self.cache[url] = None
             threading.Thread(target=self.load, args=(url,), daemon=True).start()
+
+    def backdrop(self, url, size, dim):
+        """The cover, blurred and darkened, as RGB bytes. Plain colour without one."""
+        img = self.images.get(url)
+        flat = None if img else mix(0, 0.14)
+        key = (url if img else flat, size, dim)
+        if self.made[0] != key:
+            w, h = size
+            if img:
+                from PIL import ImageEnhance, ImageFilter, ImageOps, ImageStat
+                small = ImageOps.fit(img, (64, max(2, 64 * h // w)))
+                small = ImageEnhance.Color(small.filter(ImageFilter.GaussianBlur(7))).enhance(1.4)
+                # pale covers are darkened further, so the lyrics stay readable
+                light = max(1, ImageStat.Stat(small.convert("L")).mean[0])
+                level = min(dim / 100, dim * 1.4 / light)
+                small = ImageEnhance.Brightness(small).enhance(level)
+                data = small.resize(size, Image.BICUBIC).tobytes()
+            else:
+                data = bytes(flat) * (w * h)
+            self.made = key, data
+        return self.made[1]
 
     def update(self, url, fixed=None):
         """Fade THEME towards a fixed theme, or else the cover's colours."""
@@ -621,6 +648,62 @@ class Picture:
         return "".join(f"\x1b_Ga=d,d=I,i={7340 + n},q=2\x1b\\" for n in (1, 2))
 
 
+class Mood:
+    """A soft wash that pulses on the beat and warms as the music gets busier."""
+
+    def __init__(self):
+        self.last, self.drift, self.pulse = time.monotonic(), 0.0, 0.0
+        self.bass, self.energy, self.rate, self.mood, self.hit = 0.0, 0.0, 0.0, 0.0, 0.0
+
+    def listen(self, bands, playing):
+        now = time.monotonic()
+        dt, self.last = min(0.1, now - self.last), now
+        bass = sum(bands[:6]) / 6 if playing else 0.0
+        energy = sum(bands) / len(bands) if playing else 0.0
+        self.pulse *= math.exp(-dt * 5)
+        self.rate *= math.exp(-dt / 4)  # beats per second, over a few seconds
+        # a beat is a jump in the bass above its recent level
+        if bass > self.bass * 1.25 + 0.04 and now - self.hit > 0.22:
+            self.pulse, self.hit = 1.0, now
+            self.rate += 1 / 4
+        self.bass += (bass - self.bass) * min(1, dt * 6)
+        self.energy += (energy - self.energy) * min(1, dt / 2)
+        busy = 0.5 * min(1, self.rate / 2.2) + 0.5 * max(0, min(1, (self.energy - 0.15) / 0.35))
+        self.mood += (busy - self.mood) * min(1, dt / 2)
+        self.drift += dt * (0.08 + 0.5 * self.mood)
+
+    def frame(self, size, dim):
+        """RGB bytes: calm is charcoal and slate, lively turns amber and plum."""
+        w, h = size
+        t, m, beat = self.drift, self.mood, self.pulse
+        blend = lambda a, b: [p + (q - p) * m for p, q in zip(a, b)]
+        base = blend((40, 41, 47), (44, 30, 40))
+        washes = [(cx, cy, spread * (1 + 0.25 * beat), blend(calm, lively)) for cx, cy, spread, calm, lively in (
+            (0.22 + 0.12 * math.sin(t), 0.25 + 0.10 * math.cos(t * 1.3), 0.45,
+             (78, 70, 60), (104, 56, 30)),
+            (0.80 + 0.10 * math.cos(t * 0.8), 0.72 + 0.12 * math.sin(t * 1.1), 0.48,
+             (46, 60, 80), (78, 28, 66)),
+            (0.55 + 0.25 * math.sin(t * 0.6 + 2), 0.55 + 0.20 * math.cos(t * 0.9), 0.30,
+             (62, 62, 66), (88, 36, 42)))]
+        level = dim / 40 * (1 + 0.18 * beat)
+        out = bytearray()
+        for y in range(h):
+            v = y / h
+            for x in range(w):
+                u = x / w
+                r, g, b = base
+                for cx, cy, spread, tint in washes:
+                    k = 1 - ((u - cx) ** 2 + (v - cy) ** 2) / (spread * spread * 2)
+                    if k > 0:
+                        k *= k
+                        r += (tint[0] - r) * k
+                        g += (tint[1] - g) * k
+                        b += (tint[2] - b) * k
+                out += bytes((min(255, int(r * level)), min(255, int(g * level)),
+                              min(255, int(b * level))))
+        return bytes(out)
+
+
 class Canvas:
     def __init__(self, cols, rows):
         self.cols, self.rows = cols, rows
@@ -762,17 +845,6 @@ class Spectrum:
             os.unlink(self.config)
 
 
-def draw_scene(c, bands):
-    t = time.monotonic()
-    w, h = c.cols * 2, c.rows * 4
-    energy = sum(bands) / len(bands)
-    # drifting motes
-    for i in range(c.cols * c.rows // 45):
-        x = (i * 73.7 + t * (1 + i % 4) + 6 * math.sin(t * 0.4 + i)) % w
-        y = (i * 41.3 - t * (1.5 + i % 3) * (1 + energy)) % h
-        c.dot(int(x), int(y), mix(x / w, 0.45))
-
-
 # ---- styles -------------------------------------------------------------
 # Put your own in styles.py beside this script.
 # A text style draws the current line and returns how many rows it used
@@ -816,6 +888,103 @@ def text_style(name):
 
 def bar_style(name):
     return lambda fn: BAR_STYLES.setdefault(name, fn) and fn
+
+
+# ---- background effects -------------------------------------------------
+# Drawn behind everything. Add your own in styles.py with @effect("name").
+EFFECTS = {}
+
+
+def effect(name):
+    return lambda fn: EFFECTS.setdefault(name, fn) and fn
+
+
+@effect("off")
+def no_effect(c, bands):
+    pass
+
+
+@effect("motes")
+def motes(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    energy = sum(bands) / len(bands)
+    for i in range(c.cols * c.rows // 45):
+        x = (i * 73.7 + t * (1 + i % 4) + 6 * math.sin(t * 0.4 + i)) % w
+        y = (i * 41.3 - t * (1.5 + i % 3) * (1 + energy)) % h
+        c.dot(int(x), int(y), mix(x / w, 0.45))
+
+
+@effect("rain")
+def rainfall(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    for i in range(c.cols):
+        x = (i * 37.9) % w
+        y = (i * 53.3 + t * (45 + i % 5 * 9)) % h
+        for tail in range(4):
+            c.dot(int(x - tail * 0.4), int(y) - tail, mix(x / w, 0.9 - tail * 0.15))
+
+
+@effect("snow")
+def snow(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    for i in range(c.cols * c.rows // 16):
+        x = (i * 61.7 + 5 * math.sin(t * 0.8 + i)) % w
+        y = (i * 29.9 + t * (3 + i % 4)) % h
+        shade = 120 + i % 3 * 35
+        c.dot(int(x), int(y), (shade, shade, shade + 15))
+
+
+@effect("stars")
+def stars(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    for i in range(c.cols * c.rows // 18):
+        x, y = int(i * 97.31) % w, int(i * i * 7.77 + i * 13) % h
+        glow = 0.5 + 0.5 * math.sin(t * (0.7 + i % 5 * 0.3) + i)
+        if glow > 0.25:
+            c.dot(x, y, mix(x / w, glow * 0.8))
+            if glow > 0.92 and i % 4 == 0:  # a brief sparkle
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    c.dot(x + dx, y + dy, mix(x / w, 0.5))
+
+
+@effect("fireflies")
+def fireflies(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    for i in range(30):
+        glow = 0.35 + 0.65 * abs(math.sin(t * 0.9 + i * 2.1))
+        for trail in range(5):
+            then = t - trail * 0.18
+            x = w * (0.5 + 0.47 * math.sin(then * (0.11 + i % 4 * 0.03) + i * 1.7))
+            y = h * (0.5 + 0.45 * math.sin(then * (0.17 + i % 3 * 0.04) + i * 2.9))
+            c.dot(int(x), int(y), mix(i / 29, glow * (1 - trail * 0.18)))
+            if not trail:
+                c.dot(int(x) + 1, int(y), mix(i / 29, glow))
+
+
+@effect("bubbles")
+def bubbles(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    for i in range(c.cols // 5):
+        r = 2 + i % 4
+        x = (i * 83.3) % w + 3 * math.sin(t + i)
+        y = h - (i * 47.1 + t * (5 + i % 3 * 3)) % (h + 2 * r)
+        for k in range(r * 6):
+            angle = k * math.tau / (r * 6)
+            c.dot(int(x + r * math.cos(angle)), int(y + r * math.sin(angle)), mix(x / w, 0.85))
+
+
+@effect("ripples")
+def ripples(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    loud = sum(bands[:8]) / 8  # the bass drives them
+    for i in range(4):
+        age = (t * 0.25 + i / 4) % 1
+        r = age * max(w, h) * 0.6 * (1 + loud * 0.2)
+        for k in range(int(r * 2)):
+            angle = k * math.tau / max(1, int(r * 2))
+            if k % 2 == 0:
+                c.dot(int(w / 2 + r * math.cos(angle)), int(h / 2 + r * math.sin(angle)),
+                      mix(age, 1 - age * 0.6))
 
 
 @text_style("plain")
@@ -990,15 +1159,16 @@ def load_user_styles():
 
 
 DEFAULTS = {"theme": "cover", "text": "yatra", "bars": "silk",
-            "video": "off", "brightness": "40%", "preload": True, "motes": True, "neighbours": True, "progress": True, "hints": True}
+            "video": "off", "brightness": "40%", "background": "none", "preload": True, "effect": "motes", "neighbours": True, "progress": True, "hints": True}
 MENU = (("theme", "Theme"), ("text", "Lyric style"), ("bars", "Spectrum"),
-        ("video", "Background video"), ("brightness", "Video brightness"),
-        ("preload", "Preload next song"), ("motes", "Drifting motes"), ("neighbours", "Previous / next line"),
+        ("effect", "Effect"), ("background", "Background image"),
+        ("video", "Background video"), ("brightness", "Background brightness"),
+        ("preload", "Preload next song"), ("neighbours", "Previous / next line"),
         ("progress", "Progress bar"), ("hints", "Key hints"), (None, "Reset to defaults"))
 
 
 def options(key):
-    tables = {"theme": THEMES, "text": TEXT_STYLES, "bars": BAR_STYLES,
+    tables = {"theme": THEMES, "effect": EFFECTS, "background": ("none", "album art", "mood"), "text": TEXT_STYLES, "bars": BAR_STYLES,
               "video": ("off", "same upload", "music video"),
               "brightness": ("25%", "40%", "60%")}
     return list(tables[key]) if key in tables else [True, False]
@@ -1015,6 +1185,8 @@ class Styles:
             # ignore unknown keys and values, e.g. a style you have since removed
             self.choice.update({k: v for k, v in saved.items()
                                 if k in DEFAULTS and v in options(k)})
+            if saved.get("motes") is False and "effect" not in saved:  # older setting
+                self.choice["effect"] = "off"
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         for key, value in (("text", text), ("bars", bars), ("theme", theme)):
@@ -1449,17 +1621,16 @@ def draw_menu(c, styles):
     draw_panel(c, "settings", rows, styles.row, ["↑↓ move   ←→ change   esc close"], swatch=True)
 
 
-def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, picture=None):
+def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, picture=None, covers=None, mood=None):
     cols, rows = shutil.get_terminal_size()
     c = Canvas(cols, rows)
     use_inks(styles.choice["theme"])
-    if st and styles.choice["video"] != "off":  # lighter greys stay readable over video
+    if styles.choice["background"] != "none" or (st and styles.choice["video"] != "off"):  # readable greys
         global GREY, UNLIT
         GREY, UNLIT = (tuple((a + 2 * b) // 3 for a, b in zip(ink, WHITE)) for ink in (GREY, UNLIT))
     grey, white = GREY, WHITE
     fixed = bool(THEMES.get(styles.choice["theme"]))
-    if styles.choice["motes"]:
-        draw_scene(c, bands)
+    styles.draw("effect", EFFECTS, "motes", c, bands)
     styles.draw("bars", BAR_STYLES, "silk", c, bands, rows - 7)
     top_h = rows - 13  # lyric area between header and spectrum
     mid = 3 + top_h // 2
@@ -1532,15 +1703,26 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
         c.text(rows - 1, f"{prompt} › {typing[-max(1, cols - len(prompt) - 5):]}█", mix(0), True)
 
     frame, image = None, ""
+    dim = int(styles.choice["brightness"][:-1])
+    # kitty gets a real image; elsewhere each cell is two coloured pixels
+    # a terminal cell is about twice as tall as it is wide
+    size = (480, max(2, 480 * rows * 2 // cols // 2 * 2)) if picture else (cols, rows * 2)
     if video:
-        # kitty gets a real image; elsewhere each cell is two coloured pixels
-        size = ((480, max(2, 480 * rows // cols // 2 * 2)) if picture else (cols, rows * 2))
         mode = styles.choice["video"]
-        frame = video.get(video_target(st, mode), st["pos"] if st and "pos" in st else 0,
-                          size, int(styles.choice["brightness"][:-1]))
+        frame = video.get(video_target(st, mode), st["pos"] if st and "pos" in st else 0, size, dim)
+    if not frame and covers and styles.choice["background"] == "album art":  # or video loading
+        url = (st or {}).get("art") or ""
+        covers.fetch(url)
+        frame = (covers.backdrop(url, size, dim), *size)
+    if not frame and mood and styles.choice["background"] == "mood":
+        mood.listen(bands, bool(st) and not st.get("paused", True))
+        # kitty smooths a tiny image up to full size, which keeps this cheap
+        small = (64, max(2, 64 * rows * 2 // cols // 2 * 2)) if picture else size
+        frame = (mood.frame(small, dim), *small)
+        size = small
     if picture:
         image = picture.draw(frame, cols, rows)
-    elif frame and frame[1:] == (cols, rows * 2):
+    elif frame and frame[1:] == size:
         c.pixels = frame[0]
     sys.stdout.write("\x1b[?2026h\x1b[H" + image + "\x1b[H" + c.output() + "\x1b[?2026l")
     sys.stdout.flush()
@@ -1596,7 +1778,7 @@ def main():
     old = termios.tcgetattr(fd)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
-    spectrum, video = None, Video()
+    spectrum, video, mood = None, Video(), Mood()
     kitty = os.environ.get("KITTY_WINDOW_ID") or "kitty" in os.environ.get("TERM", "")
     picture = Picture() if kitty and not os.environ.get("TMUX") else None  # tmux eats images
     try:
@@ -1651,7 +1833,7 @@ def main():
             playing = bool(st) and not st.get("paused", True)
             covers.update(st.get("art") if st else "", (THEMES.get(styles.choice["theme"]) or [None])[0])
             render(st, lyr, offset, typing, spectrum.bands(playing), styles, lib, prompt,
-                   video, picture)
+                   video, picture, covers, mood)
 
             if not select.select([fd], [], [], 0.03)[0]:
                 continue
