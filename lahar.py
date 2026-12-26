@@ -1651,12 +1651,13 @@ def load_user_styles():
 
 DEFAULTS = {"theme": "cover", "text": "yatra", "bars": "silk",
             "video": "off", "brightness": "40%", "view": "lyrics", "background": "none", "picture": "per song", "lyrics": "auto", "preload": True, "autoplay": False, "effect": "motes", "neighbours": True, "progress": True, "hints": True, "simple": False, "dj": False, "edit": "off"}
-MENU = (("simple", "Simple mode"), ("edit", "Edit mode"), ("theme", "Theme"), ("view", "Centre"), ("text", "Lyric style"), ("bars", "Spectrum"),
+MENU = (("simple", "Simple mode"), ("theme", "Theme"), ("view", "Centre"), ("text", "Lyric style"), ("bars", "Spectrum"),
         ("lyrics", "Lyrics from"),
         ("effect", "Effect"), ("dj", "DJ mode"), ("background", "Background image"), ("picture", "Picture"),
         ("video", "Background video"), ("brightness", "Background brightness"),
         ("preload", "Preload next song"), ("autoplay", "Autoplay new songs"), ("neighbours", "Previous / next line"),
-        ("progress", "Progress bar"), ("hints", "Key hints"), (None, "Reset to defaults"))
+        ("progress", "Progress bar"), ("hints", "Key hints"),
+        ("edit", "Edit mode"), (None, "Reset to defaults"))
 
 
 def picture_names():
@@ -1686,6 +1687,12 @@ def add_picture(path):
     return name
 
 
+# the edit presets' styles are listed last and shown in their own colour
+EDIT_STYLES = {"text": set(edit.TEXTS),
+               "effect": {name for name, _ in edit.EFFECT_NAMES.values()}}
+EDIT_INK = (240, 170, 80)
+
+
 def options(key):
     if key == "edit":
         return ["off", *edit.PRESETS]
@@ -1694,7 +1701,10 @@ def options(key):
     tables = {"view": ("lyrics", "circle", "nothing"), "lyrics": PROVIDERS, "theme": THEMES, "effect": EFFECTS, "background": ("none", "album art", "generative", "pictures", *edit.PRESETS), "text": TEXT_STYLES, "bars": BAR_STYLES,
               "video": ("off", "same upload", "music video"),
               "brightness": ("25%", "40%", "60%")}
-    return list(tables[key]) if key in tables else [True, False]
+    names = list(tables[key]) if key in tables else [True, False]
+    if key in EDIT_STYLES:  # stable sort, so the rest keep their order
+        names.sort(key=EDIT_STYLES[key].__contains__)
+    return names
 
 
 # starting settings that ship with lahar; yours are saved in state.json
@@ -2222,7 +2232,7 @@ def fit(s, cols):
     return s + "…"
 
 
-def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
+def draw_panel(c, title, rows, selected, footer, empty="", swatch=False, inks={}):
     """A boxed, scrolling list. rows are (label, value) pairs."""
     w = min(56, c.cols)
     extra = 4 + len(footer) + swatch
@@ -2270,14 +2280,14 @@ def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
         value = f"‹ {value} ›" if on and value else f"{value}  " if value else ""
         label = fit(label, w - 8 - width(value))
         put(x0 + 2, y, ("› " if on else "  ") + label, mix(0) if on else WHITE, on)
-        put(x0 + w - 3 - width(value), y, value, mix(1) if on else GREY, on)
+        put(x0 + w - 3 - width(value), y, value, inks.get(i, mix(1) if on else GREY), on)
     y = y0 + shown + 3
     if swatch:  # the colours in use
         for n in range(w - 8):
             put(x0 + 4 + n, y, "━", mix(n / (w - 9)))
         y += 1
     for n, text in enumerate(footer):
-        put(x0 + 3, y + n, text, GREY)
+        put(x0 + 3, y + n, text, EDIT_INK if text.startswith("!") else GREY)
 
 
 def draw_library(c, lib):
@@ -2370,12 +2380,22 @@ def draw_circle(c, st, bands, covers, layer):
 
 
 def draw_menu(c, styles):
-    rows = []
+    rows, inks = [], {}
     for key, label in MENU:
         v = styles.choice[key] if key else ""
         v = ("on" if v else "off") if isinstance(v, bool) else os.path.splitext(v)[0][:14]
+        if key in EDIT_STYLES and styles.choice[key] in EDIT_STYLES[key]:
+            inks[len(rows)] = EDIT_INK
         rows.append((label, v))
-    draw_panel(c, "settings", rows, styles.row, ["↑↓ move   ←→ change   esc close"], swatch=True)
+    warning = ""  # kept as a blank line otherwise, so the panel doesn't jump
+    key = MENU[styles.row][0]
+    if key in EDIT_STYLES and styles.choice[key] in EDIT_STYLES[key]:
+        value = styles.choice[key]
+        preset = value if key == "text" else next(
+            p for p, (name, _) in edit.EFFECT_NAMES.items() if name == value)
+        warning = f"! edit mode style, made for the {preset} preset"
+    draw_panel(c, "settings", rows, styles.row, [warning, "↑↓ move   ←→ change   esc close"], swatch=True,
+               inks=inks)
 
 
 def current_line(lines, synced, st, offset, mid, height):
@@ -2916,7 +2936,7 @@ def main():
             elif data in ("u", "p"):
                 lib.open("queue" if data == "u" else "lists")
             elif data == "t":
-                styles.cycle("text", TEXT_STYLES)
+                styles.cycle("text")
             elif data == "e":
                 if styles.choice["simple"]:
                     styles.cycle("simple")  # simple mode would hide the edit

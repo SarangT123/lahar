@@ -717,3 +717,446 @@ def orbital(c, bands):
                 nx_p, ny_p = int(cx + dx), int(cy + dy)
                 if 0 <= nx_p < w and 0 <= ny_p < h:
                     c.dot(nx_p, ny_p, c_hot)
+
+
+# ---- lyric styles that move dots --------------------------------------
+def _rnd(*n):
+    """A repeatable 0..1 value for some numbers, so shapes don't jitter."""
+    v = math.sin(sum(a * b for a, b in zip(n, (12.9898, 78.233, 37.719)))) * 43758.5453
+    return v % 1.0
+
+
+def _lyric(c, line):
+    """Lay the line out as big_style does: ([(x, y, order)], half), or None."""
+    big = big_text(line.text, c.cols * 2 - 8, max(0, line.height - 4) * 4,
+                   yatra_face(line.text))
+    if not big:
+        return None
+    dots, bw, bh = big
+    half = bh // 8 + 1
+    for key in [k for k in c.dots if line.mid - half <= k[1] <= line.mid + half]:
+        del c.dots[key]
+    y0 = line.mid * 4 - bh // 2
+    return [(x + 4, y + y0, o) for x, y, o in dots], half
+
+
+def _ink(c, x, order, frac):
+    return mix(x / (c.cols * 2)) if order <= frac else UNLIT
+
+
+_LEAVING = {}
+
+
+def _leaving(name, line, dots):
+    """The previous line's dots and how long ago it was replaced."""
+    now = time.monotonic()
+    s = _LEAVING.setdefault(name, {"text": None, "dots": [], "old": [], "at": 0.0})
+    if s["text"] != line.text:
+        s["old"], s["at"], s["text"] = s["dots"], now, line.text
+    s["dots"] = dots
+    return s["old"], now - s["at"]
+
+
+@text_style("ink bleed")
+def ink_bleed(c, line):
+    laid = _lyric(c, line)
+    if not laid:
+        return plain_text(c, line)
+    dots, half = laid
+    spread = line.age / 0.9
+    for x, y, o in dots:
+        seed_x = (x // 14) * 14 + 7
+        seed_y = line.mid * 4 + (_rnd(x // 14, 3) - 0.5) * half * 4
+        need = math.hypot(x - seed_x, y - seed_y) / (half * 5 + 8) + 0.15 * _rnd(x, y)
+        if need <= spread:
+            c.dot(x, y, _ink(c, x, o, line.frac))
+    return half
+
+
+@text_style("smoke")
+def smoke(c, line):
+    laid = _lyric(c, line)
+    if not laid:
+        return plain_text(c, line)
+    dots, half = laid
+    old, t = _leaving("smoke", line, dots)
+    if t < 1.4:
+        for x, y, _ in old:
+            r = _rnd(x, y)
+            if r > t / 1.4:  # thins out as it rises
+                c.dot(int(x + 6 * t * math.sin(y * 0.15 + t * 4 + r * 3)),
+                      int(y - t * (10 + 22 * r)), mix(x / (c.cols * 2), 0.7 * (1 - t / 1.4)))
+    for x, y, o in dots:
+        if _rnd(y, x) <= line.age / 0.5:
+            c.dot(x, y, _ink(c, x, o, line.frac))
+    return half
+
+
+@text_style("neon sign")
+def neon_sign(c, line):
+    laid = _lyric(c, line)
+    if not laid:
+        return plain_text(c, line)
+    dots, half = laid
+    tick = int(time.monotonic() * 9)
+    for x, y, o in dots:
+        tube = x // 9  # roughly one letter wide
+        on = line.age > _rnd(tube, 1) * 0.5
+        stutter = _rnd(tube, tick // 3) > 0.985 and tick % 2
+        c.dot(x, y, _ink(c, x, o, line.frac) if on and not stutter else
+              tuple(v // 2 for v in UNLIT))
+    return half
+
+
+@text_style("handwriting")
+def handwriting(c, line):
+    laid = _lyric(c, line)
+    if not laid:
+        return plain_text(c, line)
+    dots, half = laid
+    top = line.mid * 4 - half * 4
+    for x, y, o in dots:
+        when = o + 0.04 * (y - top) / (half * 8)  # the pen runs downwards
+        if when <= line.frac * 1.05:
+            fresh = line.frac * 1.05 - when < 0.025 and line.frac < 1
+            c.dot(x, y, WHITE if fresh else mix(x / (c.cols * 2)))
+    return half
+
+
+@text_style("shatter")
+def shatter(c, line):
+    laid = _lyric(c, line)
+    if not laid:
+        return plain_text(c, line)
+    dots, half = laid
+    old, t = _leaving("shatter", line, dots)
+    if t < 1.0:
+        for x, y, _ in old:
+            sx, sy = x // 7, (y + x // 3) // 7  # slanted shards
+            c.dot(int(x + (_rnd(sx, sy) - 0.5) * 50 * t),
+                  int(y - 25 * _rnd(sy, sx) * t + 110 * t * t),
+                  mix(x / (c.cols * 2), 1 - t * 0.7))
+    if line.age > 0.15 or not old:
+        for x, y, o in dots:
+            c.dot(x, y, _ink(c, x, o, line.frac))
+    return half
+
+
+# ---- scenery ----------------------------------------------------------
+_SMOOTH = {}
+
+
+def _loud(name, value, rate=0.15):
+    v = _SMOOTH.get(name, 0.0)
+    _SMOOTH[name] = v + (value - v) * rate
+    return _SMOOTH[name]
+
+
+@effect("aurora")
+def aurora(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    for k in range(3):
+        for x in range(k, w, 2):
+            u = x / w
+            top = h * (0.08 + 0.13 * k) + h * 0.09 * math.sin(u * 7 + t * 0.4 + k * 2)
+            long = int(h * (0.12 + 0.3 * level(bands, u)) * (0.7 + 0.3 * math.sin(u * 23 - t + k)))
+            for d in range(0, long, 2):
+                if _rnd(x, d, k) > d / max(1, long):
+                    c.dot(x, int(top + d), mix((k / 2 + u) % 1, 0.75 * (1 - d / long)))
+
+
+@effect("lanterns")
+def lanterns(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    count = 7 + int(_loud("lanterns", sum(bands) / len(bands), 0.04) * 25)
+    shape = ((1, 0), (2, 0), (3, 0), (0, 1), (4, 1), (0, 2), (2, 2), (4, 2),
+             (0, 3), (4, 3), (1, 4), (2, 4), (3, 4), (2, 6))
+    for i in range(min(count, 28)):
+        x = int(_rnd(i, 2) * w + 5 * math.sin(t * 0.5 + i))
+        y = int(h - (t * (3 + 4 * _rnd(i, 5)) + _rnd(i, 7) * h) % (h + 10))
+        glow = 0.6 + 0.15 * math.sin(t * 2 + i)
+        for dx, dy in shape:
+            c.dot(x + dx, y + dy, (int(255 * glow), int(150 * glow), int(60 * glow)))
+
+
+@effect("ocean")
+def ocean(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    swell = 2 + h * 0.07 * _loud("ocean", sum(bands) / len(bands), 0.1)
+    for k in range(4):  # far to near
+        base = h * (0.66 + 0.09 * k)
+        for x in range(w):
+            y = int(base + swell * (0.5 + k * 0.2) * math.sin(x * 0.05 + t * (0.6 + k * 0.3) + k * 1.7)
+                    + 2 * math.sin(x * 0.13 - t * 1.3 + k))
+            colour = (30 + 15 * k, 90 + 30 * k, 150 + 25 * k)
+            c.dot(x, y, colour)
+            for d in range(3, 10, 3):
+                if (x + d * 2 + k) % 5 == 0:
+                    c.dot(x, y + d, colour)
+
+
+_PETALS = {"last": None, "drift": 0.0}
+
+
+@effect("petals")
+def petals(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    dt = 0.0 if _PETALS["last"] is None else min(0.1, t - _PETALS["last"])
+    _PETALS["last"] = t
+    gust = _loud("petals", max(0.0, sum(bands[:6]) / 6 - 0.45), 0.2)
+    _PETALS["drift"] += dt * (4 + 90 * gust)
+    for i in range(c.cols * c.rows // 90):
+        x = int((_rnd(i, 1) * w + _PETALS["drift"] * (0.6 + _rnd(i, 4))
+                 + 6 * math.sin(t + i)) % w)
+        y = int((_rnd(i, 2) * h + t * (4 + 5 * _rnd(i, 3))) % h)
+        a = t * (1.5 + _rnd(i, 6)) + i
+        for r in (-1.5, -0.5, 0.5, 1.5):
+            c.dot(int(x + r * math.cos(a)), int(y + r * math.sin(a)),
+                  (240, 150 + i % 3 * 25, 180 + i % 3 * 15))
+        c.dot(x, y + 1, (240, 165, 190))
+
+
+@effect("city")
+def city(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    x, i = 0, 0
+    while x < w:
+        wide = 10 + int(_rnd(i, 1) * 12)
+        tall = int(h * (0.12 + 0.28 * _rnd(i, 2)))
+        for y in range(h - tall, h, 2):
+            c.dot(x, y, (80, 90, 130))
+            c.dot(x + wide - 2, y, (80, 90, 130))
+        for px in range(x, x + wide - 1):
+            c.dot(px, h - tall, (80, 90, 130))
+        lit = level(bands, x / w)
+        for wx in range(x + 3, x + wide - 4, 4):
+            for wy in range(h - tall + 4, h - 2, 5):
+                if _rnd(wx, wy, int(t / 3 + _rnd(wy, wx))) < 0.08 + lit * 0.8:
+                    for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                        c.dot(wx + dx, wy + dy, (255, 205, 110))
+        x, i = x + wide, i + 1
+
+
+_KOI = {"rings": [], "low": 0.0, "at": 0.0}
+
+
+@effect("koi")
+def koi(c, bands):
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+
+    def swim(i, when):
+        a = when * (0.16 + 0.025 * i) + i * 2.3
+        return (w * (0.5 + 0.4 * math.sin(a)),
+                h * (0.5 + 0.38 * math.sin(a * 1.7 + i)))
+
+    low = sum(bands[:6]) / 6
+    if low - _KOI["low"] > 0.12 and t - _KOI["at"] > 0.6:  # a beat
+        _KOI["at"] = t
+        _KOI["rings"].append((*swim(len(_KOI["rings"]) % 4, t), t))
+    _KOI["low"] = low
+    _KOI["rings"] = [r for r in _KOI["rings"] if t - r[2] < 2.5]
+    for x, y, born in _KOI["rings"]:
+        age = t - born
+        for k in range(70):
+            c.dot(int(x + age * 18 * math.cos(k * math.tau / 70)),
+                  int(y + age * 18 * math.sin(k * math.tau / 70)),
+                  mix(x / w, 0.7 * (1 - age / 2.5)))
+    for i in range(4):
+        colour = ((245, 120, 50), (235, 235, 225), (230, 80, 60), (250, 180, 70))[i]
+        for part in range(12):
+            x, y = swim(i, t - part * 0.16)
+            y += math.sin(t * 5 - part * 0.7 + i) * part * 0.2  # tail wag
+            r = max(0.0, 3.2 - abs(part - 2) * 0.35) if part < 10 else part - 8
+            for k in range(14):
+                c.dot(int(x + r * math.cos(k * math.tau / 14)),
+                      int(y + r * math.sin(k * math.tau / 14)), colour)
+
+
+@text_style("pop")
+def pop(c, line):
+    """Like feel good, in the theme's colours."""
+    found = edit.setup(c, line, "sans:bold")
+    if not found:
+        return plain_text(c, line)
+    words, font, cx, cy, w, h = found
+    now, age = edit.schedule(words, line.frac, line.age)
+    first = now - now % 4
+    group = words[first:first + 4]
+    rows = [group] if len(group) < 3 else [group[:2], group[2:]]
+    each, n = h * 0.7 / max(2, len(rows)), first
+    for r, row in enumerate(rows):
+        arts = [edit.lettering(word, font, int(w * 0.84 / len(row)), int(each * 0.8))
+                for word in row]
+        x = cx - (sum(a[1] for a in arts) + 10 * (len(arts) - 1)) / 2
+        y = cy + (r - (len(rows) - 1) / 2) * each
+        for art in arts:
+            if n <= now:
+                since = age if n == now else 1
+                drop = ((1 - edit.ease(since / 0.35)) * -18
+                        + math.sin(since * 16) * 5 * max(0, 1 - since / 0.5))
+                bob = 1.5 * math.sin(time.monotonic() * 3 + n)
+                edit.stamp(c, art, x + art[1] / 2, y + drop + bob, mix(n % 4 / 3))
+            x += art[1] + 10
+            n += 1
+    return line.height // 2 - 1
+
+
+_SPOT = {"x": None, "y": 0.0, "last": 0.0}
+
+
+@text_style("spotlight")
+def spotlight(c, line):
+    """A dark stage, and a soft beam that follows the singing."""
+    big = big_text(line.text, c.cols * 2 - 8, max(0, line.height - 4) * 4,
+                   yatra_face(line.text))
+    if not big:
+        return plain_text(c, line)
+    dots, bw, bh = big
+    y0 = line.mid * 4 - bh // 2
+    c.dots.clear()  # lights out: drop the effect behind
+
+    here = [d for d in dots if abs(d[2] - line.frac) < 0.05] or \
+        [min(dots, key=lambda d: abs(d[2] - line.frac))]
+    tx = sum(d[0] for d in here) / len(here) + 4
+    ty = sum(d[1] for d in here) / len(here) + y0
+    s, now = _SPOT, time.monotonic()
+    ease = 1.0 if s["x"] is None or now - s["last"] > 1 else 1 - math.exp(-(now - s["last"]) * 9)
+    s["x"] = tx if s["x"] is None else s["x"] + (tx - s["x"]) * ease
+    s["y"] += (ty - s["y"]) * ease
+    s["last"] = now
+    sx, sy, radius = s["x"], s["y"], max(16.0, min(22.0, bh * 0.4))
+
+    top = 8  # the beam comes down from above
+    for y in range(top, int(sy - radius), 3):
+        spread = radius * (0.15 + 0.85 * (y - top) / max(1.0, sy - top))
+        mid = c.cols + (sx - c.cols) * (y - top) / max(1.0, sy - top)
+        for x in range(int(mid - spread), int(mid + spread), 4):
+            if _rnd(x, y) > 0.55:
+                c.dot(x, y, mix(0.5, 0.4))
+    for y in range(int(sy - radius), int(sy + radius) + 1, 3):  # the pool of light
+        for x in range(int(sx - radius), int(sx + radius) + 1, 3):
+            d = math.hypot(x - sx, y - sy) / radius
+            if d < 1:
+                c.dot(x, y, mix(x / (c.cols * 2), 0.7 * (1 - d * d)))
+
+    for x, y, o in dots:
+        px, py = x + 4, y + y0
+        d = math.hypot(px - sx, py - sy) / radius
+        if d < 1:
+            c.dot(px, py, _lerp_rgb(mix(px / (c.cols * 2)), WHITE, 1 - d))
+        else:
+            c.dot(px, py, mix(px / (c.cols * 2), 0.4) if o <= line.frac else (55, 56, 68))
+    return bh // 8 + 1
+
+
+# ---- dithered scenes --------------------------------------------------
+# drawn in greys, then turned into dots; they keep clear of the lyrics
+_SCENE = {}
+_BAYER = (0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)
+
+
+def _scene(c, name, paint, bands, fps=10):
+    if not Image:
+        return
+    w, h = c.cols * 2, c.rows * 4
+    key = (w, h, int(time.monotonic() * fps))
+    s = _SCENE.setdefault(name, {"key": None, "dots": []})
+    if s["key"] != key:
+        im = Image.new("L", (w, h), 0)
+        paint(im, edit.ImageDraw.Draw(im), w, h, bands)
+        px = im.tobytes()
+        # an ordered dither stays still from frame to frame, so it doesn't crawl
+        s["key"], s["dots"] = key, [
+            (i % w, i // w) for i, v in enumerate(px)
+            if v and v > _BAYER[(i // w % 4) * 4 + i % w % 4] * 16 + 8]
+    for x, y in s["dots"]:
+        c.dot(x, y, mix(x / w, 0.7))
+
+
+def _stars(d, w, h, count, seed):
+    rng, t = random.Random(seed), time.monotonic()
+    for i in range(count):
+        x, y = rng.randrange(w), rng.randrange(max(1, h))
+        if math.sin(t * 0.8 + i * 2.3) > -0.7:  # the odd twinkle
+            d.point((x, y), fill=255)
+
+
+def _crescent(d, x, y, r):
+    d.ellipse((x, y, x + 2 * r, y + 2 * r), fill=255)
+    d.ellipse((x + r * 0.7, y - r * 0.3, x + r * 2.7, y + r * 1.7), fill=0)
+
+
+_PLANET = {}
+
+
+def _paint_planetrise(im, d, w, h, bands):
+    _stars(d, w, int(h * 0.75), w * h // 320, 4)
+    top = int(h * 0.72)
+    if _PLANET.get("size") != (w, h):
+        r, cx = w * 0.68, w / 2
+        cy = top + r
+        land = Image.new("L", (w, h - top), 0)
+        px = land.load()
+        for y in range(h - top):
+            for x in range(w):
+                dx, dy = (x - cx) / r, (y + top - cy) / r
+                q = dx * dx + dy * dy
+                if q < 1:
+                    rim = max(0, 1 - math.sqrt(1 - q) * 2.4)
+                    bands_ = max(0, math.sin(dx * 9 + math.sin(dy * 23) * 2))
+                    px[x, y] = int(min(255, 235 * rim + 45 * bands_))
+        _PLANET.update(size=(w, h), land=land)
+    glow = 0.75 + 0.6 * _loud("planetrise", sum(bands[:6]) / 6, 0.3)  # the rim swells
+    im.paste(_PLANET["land"].point([min(255, int(v * glow)) for v in range(256)]), (0, top))
+    _crescent(d, w * 0.82, h * 0.04, h * 0.07)
+
+
+def _paint_moon_sea(im, d, w, h, bands):
+    t = time.monotonic()
+    low = _loud("moon sea", sum(bands[:6]) / 6, 0.3)
+    _stars(d, w, int(h * 0.7), w * h // 420, 7)
+    mx, r = w * 0.855, h * 0.085
+    d.ellipse((mx - r, h * 0.03, mx + r, h * 0.03 + 2 * r), fill=255)
+    horizon = int(h * 0.76)
+    d.line((0, horizon, w, horizon), fill=255)
+    rng = random.Random(2)
+    for row, y in enumerate(range(horizon + 4, h, 3)):
+        spread = (y - horizon + 2) * 0.9
+        x = mx - spread
+        while x < mx + spread:  # the moon's reflection, stirred by the bass
+            n = rng.uniform(3, 10)
+            sway = math.sin(t * 2 + row * 1.3 + x * 0.1) * (1 + 7 * low)
+            d.line((x + sway, y, min(x + n, mx + spread) + sway, y), fill=255)
+            x += n + rng.uniform(2, 5)
+        for _ in range(w // 33):
+            x = (rng.randrange(w) + t * (2 + row % 3) * (1 if row % 2 else -1)) % w
+            d.line((x, y, x + 7, y), fill=130)
+
+
+def _paint_ridges(im, d, w, h, bands):
+    t = time.monotonic()
+    loud = _loud("ridges", sum(bands) / len(bands), 0.15)
+    _stars(d, w, int(h * 0.65), w * h // 360, 3)
+    _crescent(d, w * 0.05, h * 0.03, h * 0.08)
+    for k, (base, amp, shade) in enumerate(((0.79, 0.14, 75), (0.88, 0.10, 35), (0.95, 0.07, 0))):
+        a = h * amp * (0.7 + 0.8 * loud)
+        points = [(x, h * base + a * (0.6 * math.sin(x * 10 / w + k * 2 + t * 0.05 * (k + 1))
+                                      + 0.4 * math.sin(x * 26 / w + k * 5 + t * 0.09 * (k + 1))))
+                  for x in range(0, w + 4, 4)]
+        d.polygon(points + [(w, h), (0, h)], fill=shade)
+        d.line(points, fill=255)
+
+
+@effect("planetrise")
+def planetrise(c, bands):
+    _scene(c, "planetrise", _paint_planetrise, bands)
+
+
+@effect("moon sea")
+def moon_sea(c, bands):
+    _scene(c, "moon sea", _paint_moon_sea, bands)
+
+
+@effect("ridges")
+def ridges(c, bands):
+    _scene(c, "ridges", _paint_ridges, bands)

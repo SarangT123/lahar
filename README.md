@@ -104,7 +104,8 @@ spectrum, effects, backgrounds or album art.
 
 ## Styles
 
-Text: `yatra` (default), `plain`, `big`, `wave`, `outline`, `typewriter`, `caps`, `bounce`
+Text: `yatra` (default), `plain`, `big`, `wave`, `outline`, `typewriter`, `build`, `caps`, `bounce`,
+`mass`, `phonk`, `feel good`, `romance`
 
 Bars: `silk`, `bars`, `dots`, `rain`, `peaks`, `ribbon`, `off`, `skyline`
 

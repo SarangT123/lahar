@@ -247,6 +247,11 @@ def phonk_text(c, line):
 
 
 def feel_good_text(c, line):
+    """The build-up in its own warm colours."""
+    return build_up(c, line, ((255, 255, 255), (255, 214, 70), (110, 235, 220), (255, 150, 110)))
+
+
+def build_up(c, line, colours):
     """The line builds up word by word, each one bouncing into place."""
     found = setup(c, line, "sans:bold")
     if not found:
@@ -256,7 +261,6 @@ def feel_good_text(c, line):
     first = now - now % 4
     group = words[first:first + 4]
     rows = [group] if len(group) < 3 else [group[:2], group[2:]]
-    colours = ((255, 255, 255), (255, 214, 70), (110, 235, 220), (255, 150, 110))
     each, n = h * 0.7 / max(2, len(rows)), first
     for r, row in enumerate(rows):
         arts = [lettering(word, font, int(w * 0.84 / len(row)), int(each * 0.8)) for word in row]
