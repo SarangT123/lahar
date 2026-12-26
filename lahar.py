@@ -49,10 +49,25 @@ OTHER_VERSION = ("live", "remix", "cover", "karaoke", "instrumental", "sped up",
                  "reverb", "nightcore", "8d", "acoustic", "reaction", "1 hour", "loop")
 
 
+CHOSEN = re.compile(r"\s*<([a-z]+://[^<>\s]+)>$")  # the video you picked in search
+
+
+def show_song(line):
+    return CHOSEN.sub("", line)
+
+
 def split_song(line):
-    """A queue or playlist line -> (what to search for, length in seconds or 0)."""
-    m = LENGTH.search(line)
-    return (line[:m.start()], int(m[1]) * 60 + int(m[2])) if m else (line, 0)
+    """A queue or playlist line -> (what to play, length in seconds or 0)."""
+    chosen = CHOSEN.search(line)
+    name = show_song(line)
+    m = LENGTH.search(name)
+    name, length = (name[:m.start()], int(m[1]) * 60 + int(m[2])) if m else (name, 0)
+    return (chosen[1] if chosen else name), length
+
+
+def name_of(line):
+    """The song's name, without its length or address."""
+    return LENGTH.sub("", show_song(line))
 
 
 def words(text):
@@ -84,9 +99,9 @@ def needs_search(query):
     return "://" not in query and not os.path.exists(query)
 
 
-def start_search(query, out):
+def start_search(query, out, count=5):
     return subprocess.Popen(
-        ["yt-dlp", "--quiet", "--no-warnings", "--flat-playlist", "-J", "--", f"ytsearch5:{query}"],
+        ["yt-dlp", "--quiet", "--no-warnings", "--flat-playlist", "-J", "--", f"ytsearch{count}:{query}"],
         stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
@@ -134,11 +149,41 @@ def captions(info):
         return []
 
 
-def find_lyrics(artist, title, duration, query="", url="", info=None):
+PROVIDERS = ("auto", "lrclib", "netease", "captions")
+
+
+def netease_api(path, **params):
+    url = f"https://music.163.com/api/{path}?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0",
+                                               "Referer": "https://music.163.com/"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+def netease(name, duration):
+    """Timed lines from NetEase Cloud Music (unofficial, no key), or []."""
+    found = netease_api("search/get", s=name, type=1, limit=10)
+    wanted = words(name)
+    hits = []
+    for song in (found.get("result") or {}).get("songs") or []:
+        # the title must be in what we asked for, or it is some other song
+        if words(re.sub(r"\(.*?\)", "", song.get("name", ""))) <= wanted:
+            hits.append(song)
+    gap = lambda h: abs(h.get("duration", 0) / 1000 - duration) if duration else 0
+    for song in sorted(hits, key=gap)[:3]:
+        text = (netease_api("song/lyric", id=song["id"], lv=1).get("lrc") or {}).get("lyric", "")
+        lines = [(t, l) for t, l in parse_lrc(text)
+                 if not re.match(r"\s*(作词|作曲|编曲|制作人|混音)\s*[:：]", l)]
+        if len(lines) > 3:
+            return lines
+    return []
+
+
+def find_lyrics(artist, title, duration, query="", url="", info=None, provider="auto"):
     """Returns (lines, synced, note)."""
     if info is None:
         info = video_info(url) if url else {}
-    query = split_song(query)[0]
+    query = name_of(query)
     tries = []
     who = ", ".join(info.get("artists") or []) or info.get("artist") or ""
     if info.get("track") and who:  # the real song details beat the video title
@@ -153,7 +198,7 @@ def find_lyrics(artist, title, duration, query="", url="", info=None):
         tries.append({"q": query})
     plain, far, failed = None, None, False
     gap = lambda h: abs((h.get("duration") or 0) - duration) if duration else 0
-    for params in tries:
+    for params in tries if provider in ("auto", "lrclib") else []:
         try:
             hits = api(params)
         except Exception:
@@ -167,15 +212,27 @@ def find_lyrics(artist, title, duration, query="", url="", info=None):
             if not far or gap(best) < gap(far):
                 far = best
         plain = plain or next((h["plainLyrics"] for h in hits if h.get("plainLyrics")), None)
-    lines = captions(info)  # timed to this very video
-    if len(lines) > 3:
-        return lines, True, "using the video's captions"
+    if provider in ("auto", "captions"):
+        lines = captions(info)  # timed to this very video
+        if len(lines) > 3:
+            return lines, True, "using the video's captions"
+    if provider == "netease" or (provider == "auto" and not far):
+        track = info.get("track") or ""
+        name = f"{who} {clean(track)}" if track and who else clean(f"{artist} {title}".strip())
+        try:
+            lines = netease(name, duration)
+        except Exception:
+            lines, failed = [], True
+        if lines:
+            return lines, True, "lyrics from NetEase"
     if far:
         note = "timing may drift, nudge with [ ]" if gap(far) > 5 else ""
         return parse_lrc(far["syncedLyrics"]), True, note
     if plain:
         return [(0, l) for l in plain.splitlines()], False, "unsynced, scrolling by estimate"
-    return [], False, "couldn't reach lrclib" if failed else "no lyrics found"
+    if failed:
+        return [], False, "couldn't reach the lyrics provider"
+    return [], False, "no lyrics found" if provider == "auto" else f"no lyrics on {provider}"
 
 
 class Preloader:
@@ -258,14 +315,15 @@ class Mpv:
         self.stop()
         self.query, self.info = query, info
         what, _ = split_song(query)
+        name = name_of(query)
         if info:
-            self.start(info["filepath"], info.get("title") or what, info.get("webpage_url"))
+            self.start(info["filepath"], info.get("title") or name, info.get("webpage_url"))
         elif needs_search(what):
             self.found = tempfile.NamedTemporaryFile("r", suffix=".json", delete=False).name
             with open(self.found, "w") as out:
                 self.proc = start_search(what, out)
         else:
-            self.start(what, url=what if "://" in what else "")
+            self.start(what, name if name != what else "", url=what if "://" in what else "")
 
     def start(self, target, title="", url=""):
         self.url, self.title = url or "", title
@@ -306,12 +364,12 @@ class Mpv:
     def state(self):
         pos = self.cmd("get_property", "time-pos")
         if pos is None:
-            return {"loading": True, "title": split_song(self.query)[0]}
+            return {"loading": True, "title": name_of(self.query)}
         meta = self.cmd("get_property", "metadata") or {}
         meta = {k.lower(): v for k, v in meta.items()}
         return {
             # the title we set is steady; mpv can be slow to answer at first
-            "title": self.title or self.cmd("get_property", "media-title") or split_song(self.query)[0],
+            "title": self.title or self.cmd("get_property", "media-title") or name_of(self.query),
             "artist": "",  # YouTube 'artist' is often the uploader
             "uploader": meta.get("uploader", ""),
             "pos": pos,
@@ -610,7 +668,7 @@ def video_target(st, mode):
         return ""
     if mode == "music video":
         who = st.get("artist") or ""
-        name = split_song(st.get("query") or "")[0] or f"{who} {clean(st['title'])}".strip()
+        name = name_of(st.get("query") or "") or f"{who} {clean(st['title'])}".strip()
         return name if "://" in name else f"ytsearch1:{name} official music video"
     url = st.get("url") or ""
     return url if "://" in url else ""
@@ -1163,8 +1221,9 @@ def load_user_styles():
 
 
 DEFAULTS = {"theme": "cover", "text": "yatra", "bars": "silk",
-            "video": "off", "brightness": "40%", "background": "none", "preload": True, "effect": "motes", "neighbours": True, "progress": True, "hints": True}
+            "video": "off", "brightness": "40%", "background": "none", "lyrics": "auto", "preload": True, "effect": "motes", "neighbours": True, "progress": True, "hints": True}
 MENU = (("theme", "Theme"), ("text", "Lyric style"), ("bars", "Spectrum"),
+        ("lyrics", "Lyrics from"),
         ("effect", "Effect"), ("background", "Background image"),
         ("video", "Background video"), ("brightness", "Background brightness"),
         ("preload", "Preload next song"), ("neighbours", "Previous / next line"),
@@ -1172,7 +1231,7 @@ MENU = (("theme", "Theme"), ("text", "Lyric style"), ("bars", "Spectrum"),
 
 
 def options(key):
-    tables = {"theme": THEMES, "effect": EFFECTS, "background": ("none", "album art", "generative"), "text": TEXT_STYLES, "bars": BAR_STYLES,
+    tables = {"lyrics": PROVIDERS, "theme": THEMES, "effect": EFFECTS, "background": ("none", "album art", "generative"), "text": TEXT_STYLES, "bars": BAR_STYLES,
               "video": ("off", "same upload", "music video"),
               "brightness": ("25%", "40%", "60%")}
     return list(tables[key]) if key in tables else [True, False]
@@ -1328,6 +1387,7 @@ class Library:
         self.name, self.songs = "", []  # the playlist open in "songs"
         self.current, self.pending, self.back = "", "", None  # for "pick"
         self.doomed = None  # playlist waiting for a second x
+        self.hits, self.searching, self.found = [], None, ""
         self.message, self.until = "", 0
 
     def say(self, message):
@@ -1348,7 +1408,38 @@ class Library:
         if not busy:
             self.next()
 
+    def search(self, text):
+        self.stop_search()
+        self.hits = []
+        if not shutil.which("yt-dlp"):
+            return self.say("searching needs yt-dlp")
+        self.found = tempfile.NamedTemporaryFile("r", suffix=".json", delete=False).name
+        with open(self.found, "w") as out:
+            self.searching = start_search(text, out, 10)
+        self.open("results")
+
+    def tick(self):
+        """Collect the search results when they arrive."""
+        if not self.searching or self.searching.poll() is None:
+            return
+        try:
+            with open(self.found) as f:
+                self.hits = [h for h in json.load(f)["entries"] if h and h.get("url")]
+        except (OSError, ValueError, KeyError, TypeError):
+            self.say("search failed")
+        self.stop_search()
+
+    def stop_search(self):
+        if self.searching and self.searching.poll() is None:
+            self.searching.kill()
+            self.searching.wait()
+        if self.found and os.path.exists(self.found):
+            os.unlink(self.found)
+        self.searching, self.found = None, ""
+
     def rows(self):
+        if self.view == "results":
+            return [result_line(h) for h in self.hits]
         if self.view == "queue":
             return self.queue
         return self.songs if self.view == "songs" else playlist_names()
@@ -1390,7 +1481,9 @@ class Library:
         if not text:
             return
         try:
-            if prompt == "play":
+            if prompt == "search":
+                self.search(text)
+            elif prompt == "play":
                 if not self.play(text):
                     self.say("playing needs mpv and yt-dlp")
             elif prompt == "add":
@@ -1433,6 +1526,7 @@ class Library:
             elif self.view == "songs":
                 self.open("lists")
             else:
+                self.stop_search()
                 self.view = None
         elif k in ("\x1b[A", "k"):
             self.row -= 1
@@ -1444,6 +1538,19 @@ class Library:
             if enter and chosen:
                 self.put(chosen, self.pending)
                 self.done_picking()
+        elif self.view == "results":
+            if k == "f":
+                return "search"
+            if chosen and enter:
+                if self.play(chosen):
+                    self.view = None
+                else:
+                    self.say("playing needs mpv and yt-dlp")
+            elif chosen and k in ("a", "e"):
+                self.say(f"queued: {name_of(chosen)}")
+                self.add([chosen], busy)
+            elif chosen and k == "+":
+                self.pick(chosen)
         elif self.view == "lists":
             if k == "i":
                 return "import"
@@ -1528,6 +1635,14 @@ class Library:
 
 
 
+def result_line(hit):
+    """A search result as a queue line that remembers which video it was."""
+    title = " ".join((hit.get("title") or "untitled").split())
+    sec = int(hit.get("duration") or 0)
+    length = f" [{sec // 60}:{sec % 60:02d}]" if sec else ""
+    return f"{title}{length} <{hit['url']}>"
+
+
 def fit(s, cols):
     if width(s) <= cols:
         return s
@@ -1540,7 +1655,7 @@ def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
     """A boxed, scrolling list. rows are (label, value) pairs."""
     w = min(56, c.cols)
     extra = 4 + len(footer) + swatch
-    shown = max(1, min(len(rows), c.rows - extra - 2, 12)) if rows else 1
+    shown = max(1, min(len(rows), c.rows - extra - 2, 14)) if rows else 1
     first = max(0, min(selected - shown // 2, len(rows) - shown))
     h = shown + extra
     x0, y0 = (c.cols - w) // 2, max(0, (c.rows - h) // 2)
@@ -1595,9 +1710,13 @@ def draw_panel(c, title, rows, selected, footer, empty="", swatch=False):
 
 
 def draw_library(c, lib):
-    songs = [(f"{n}. {song}", "") for n, song in enumerate(lib.rows(), 1)]
+    songs = [(f"{n}. {show_song(song)}", "") for n, song in enumerate(lib.rows(), 1)]
     names = [(name, "") for name in playlist_names()]
-    if lib.view == "queue":
+    if lib.view == "results":
+        draw_panel(c, "search results", songs, lib.row,
+                   ["enter play  a queue  + to playlist", "f search again  esc close"],
+                   "searching…" if lib.searching else "nothing found, press f to try again")
+    elif lib.view == "queue":
         draw_panel(c, f"queue ({len(songs)})", songs, lib.row,
                    ["enter play  d remove  J/K reorder", "a add  + to playlist  w save all",
                     "z shuffle  c clear  esc close"], "empty, press a to add a song")
@@ -1607,7 +1726,7 @@ def draw_library(c, lib):
                     "+ copy to playlist  esc back"], "empty, press a to add a song")
     elif lib.view == "pick":
         draw_panel(c, "add to playlist", names, lib.row,
-                   [fit(lib.pending, min(50, c.cols - 6)), "enter add  n new  esc cancel"],
+                   [fit(show_song(lib.pending), min(50, c.cols - 6)), "enter add  n new  esc cancel"],
                    "none yet, press n to make one")
     elif lib.view == "lists":
         draw_panel(c, "playlists", names, lib.row,
@@ -1699,10 +1818,10 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
     if typing is None:
         if styles.choice["hints"]:
             queued = f" ({len(lib.queue)})" if lib.queue else ""
-            hint = (f"/ play  a add  + save  n next  u queue{queued}  p lists  "
+            hint = (f"/ play  f search  a add  + save  n next  u queue{queued}  p lists  "
                     "space pause  , settings  q quit")
             c.text(rows - 1, fit(hint if width(hint) <= cols else
-                                 "/ play  u queue  p lists  , settings  q quit", cols), grey)
+                                 "/ play  f search  u queue  , settings  q quit", cols), grey)
     else:
         c.text(rows - 1, f"{prompt} › {typing[-max(1, cols - len(prompt) - 5):]}█", mix(0), True)
 
@@ -1794,9 +1913,11 @@ def main():
         sys.stdout.write("\x1b[?1049h\x1b[?25l")
         while True:
             mpv.tick()
+            lib.tick()
+            provider = styles.choice["lyrics"]
             if mpv.proc is not None and not mpv.alive():  # song ended, not stopped by us
                 if mpv.proc.returncode:
-                    lib.say(f"couldn't play: {split_song(mpv.query)[0]}")
+                    lib.say(f"couldn't play: {name_of(mpv.query)}")
                 mpv.proc = None
                 if lib.queue:
                     lib.next()
@@ -1808,29 +1929,31 @@ def main():
                 loader.want(lib.queue[0] if lib.queue else None)
             upcoming = loader.ready()
             if upcoming:  # its lyrics and cover can be fetched early too
-                title = upcoming.get("title") or split_song(loader.query)[0]
-                if ("", title) not in cache:
-                    cache["", title] = None
+                title = upcoming.get("title") or name_of(loader.query)
+                if (provider, "", title) not in cache:
+                    cache[provider, "", title] = None
                     threading.Thread(target=fetch, daemon=True, args=(
-                        ("", title), "", title, upcoming.get("duration") or 0, loader.query,
-                        "", upcoming)).start()
+                        (provider, "", title), "", title, upcoming.get("duration") or 0, loader.query,
+                        "", upcoming, provider)).start()
                 covers.fetch(youtube_thumb(upcoming.get("webpage_url")))
             lyr = None
             if st and not st.get("loading"):
-                key = (st["artist"], st["title"])
+                key = (provider, st["artist"], st["title"])
                 if key != last_key:
                     last_key, offset = key, 0.0
                 if key not in cache:
                     cache[key] = None
                     artist = st["artist"]
                     threading.Thread(target=fetch, daemon=True, args=(
-                        key, artist, st["title"], st["dur"], st["query"], st.get("url", ""))).start()
+                        key, artist, st["title"], st["dur"], st["query"], st.get("url", ""),
+                        None, provider)).start()
                 lyr = cache[key]
             # for mpv, keep the words that found the song, so it plays the same again
             lib.current = ""
             if st and st.get("source", "mpv") == "mpv":
                 lib.current = mpv.query
-                if "://" in lib.current and not st.get("loading"):
+                bare = lib.current == split_song(lib.current)[0] and "://" in lib.current
+                if bare and not st.get("loading"):
                     lib.current = clean(st["title"])
             elif st:
                 lib.current = " - ".join(filter(None, (st["artist"], clean(st["title"]))))
@@ -1875,6 +1998,8 @@ def main():
                 break
             elif data in ("/", "a"):
                 prompt, typing = "play" if data == "/" else "add", ""
+            elif data == "f":
+                prompt, typing = "search", ""
             elif data == "n":
                 lib.next()
             elif data == "+":
@@ -1912,6 +2037,7 @@ def main():
         if picture:
             sys.stdout.write(picture.clear())
         loader.close()
+        lib.stop_search()
         mpv.stop()
         if spectrum:
             spectrum.close()

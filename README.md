@@ -54,6 +54,7 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 |---|---|
 | `/` | search and play a song |
 | `a` | search and add a song to the queue |
+| `f` | search and choose from the results |
 | `n` | play the next queued song |
 | `+` | add the current song to a playlist |
 | `u` | show the queue |
@@ -174,3 +175,9 @@ Set it to `generative` for art painted by the music: each hit blooms a soft
 shape, low notes on the left and high notes on the right, in the theme's colours.
 It needs `cava` to hear the song.
 Background video covers it when it is playing.
+
+## Lyrics provider
+
+"Lyrics from" in settings picks `auto` (default: tries the others in turn),
+`lrclib`, `netease` (unofficial, may stop working) or the video's `captions`.
+Changing it reloads the current song's lyrics.
