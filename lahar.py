@@ -7,11 +7,12 @@
 Needs: mpv, yt-dlp (to play), playerctl (to follow other players).
 Nicer with: python-pillow (big lyrics), cava (real spectrum).
 """
-import argparse, base64, codecs, colorsys, csv, functools, io, json, math, os, re, select, shutil, signal, socket, subprocess
+import argparse, array, base64, codecs, colorsys, csv, functools, io, json, math, os, re, select, shutil, signal, socket, subprocess
 import random, sys, tempfile, termios, threading, time, tty, unicodedata, zlib
 import urllib.parse, urllib.request
 from types import SimpleNamespace
 
+import edit
 import recommend
 
 try:
@@ -374,7 +375,7 @@ HELP = [("/", "search and play"), ("f", "search and choose"), ("o", "play your o
         ("← →", "seek 5 seconds"), ("9  0", "volume down or up"), ("d", "download song"),
         ("+", "add to a playlist"), ("u", "queue"), ("p", "playlists"), ("i", "taste profile"),
         ("[  ]", "lyric timing (remembered)"), ("t", "text style"), ("b", "bar style"),
-        ("v", "centre view"), ("m", "simple or full view"), (",", "settings"),
+        ("v", "centre view"), ("e", "next edit preset"), ("m", "simple or full view"), (",", "settings"),
         ("s", "stop"), ("q", "quit")]
 
 
@@ -605,6 +606,8 @@ class Mpv:
             "art": youtube_thumb((self.info or {}).get("webpage_url"), meta.get("purl"),
                                  self.cmd("get_property", "path"), self.url),
         }
+        path = self.cmd("get_property", "path") or ""
+        found["file"] = path if os.path.isfile(path) else ""
         what = split_song(self.query)[0]
         if os.path.isfile(what):  # your own file: use its tags or name, never its path
             stem = os.path.splitext(os.path.basename(what))[0]
@@ -1204,6 +1207,128 @@ class Spectrum:
             os.unlink(self.config)
 
 
+# ---- hype moments ---------------------------------------------------------
+STEP = 0.25  # seconds of audio behind each loudness reading
+
+
+def find_hype(levels, most=4):
+    """Loudness readings -> [(start, end)] in seconds of the most intense parts."""
+    n, span = len(levels), int(4 / STEP)
+    if n < span * 4:
+        return []
+    typical = sorted(levels)[n // 2]
+    mean = lambda a, b: sum(levels[a:b]) / max(1, b - a)
+    ranked = []
+    for i in range(span, n - span):
+        ahead = mean(i, i + span)
+        if ahead > typical * 1.15:  # loud, and better still if it just jumped
+            ranked.append((ahead + 2 * max(0, ahead - mean(i - span, i)), i))
+    found = []
+    for _, i in sorted(ranked, reverse=True):
+        start, end = i * STEP, i + span
+        while end < min(n - 1, i + span * 3) and mean(end, end + 4) > typical * 1.15:
+            end += 1
+        if all(end * STEP + 8 < a or start > b + 8 for a, b in found):
+            found.append((start, end * STEP))
+        if len(found) == most:
+            break
+    return sorted(found)
+
+
+class Hype:
+    """How intense the song is right now, from 0 to 1.
+
+    A file on disk is read through first, so the moments are known in advance.
+    Anything else is judged as it plays, which needs cava."""
+    RATE = 8000
+
+    def __init__(self):
+        self.files, self.level, self.stamp = {}, 0.0, time.monotonic()
+        self.song, self.fast, self.slow, self.since, self.until, self.ready = None, 0, None, 0, 0, 0
+
+    def analyse(self, path):
+        levels, size = [], int(self.RATE * STEP) * 2
+        try:
+            proc = subprocess.Popen(
+                ["ffmpeg", "-loglevel", "quiet", "-nostdin", "-i", path, "-vn", "-ac", "1",
+                 "-ar", str(self.RATE), "-f", "s16le", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            with proc:
+                while len(data := proc.stdout.read(size)) == size:
+                    samples = array.array("h", data)
+                    levels.append(math.sqrt(sum(v * v for v in samples) / len(samples)))
+            self.files[path] = find_hype(levels) if proc.returncode == 0 else None
+        except (OSError, ValueError):
+            self.files[path] = None
+
+    def live(self, raw, now):
+        """Is the music much louder than it has been lately?"""
+        loud = sum(raw) / len(raw)
+        if self.slow is None:  # start from how the song sounds now, not from silence
+            self.fast = self.slow = loud
+        step = min(0.2, now - self.stamp)
+        self.fast += (loud - self.fast) * min(1, step / 0.4)
+        self.slow += (loud - self.slow) * min(1, step / 8)
+        if self.until:
+            if now - self.since > 12 or self.fast < self.slow * 1.05:
+                self.until, self.ready = 0, now + 15
+        elif now > self.ready and self.fast > 0.12 and self.fast > self.slow * 1.25:
+            self.until, self.since = 1, now
+        return bool(self.until)
+
+    def update(self, st, raw):
+        now, on = time.monotonic(), False
+        if st and not st.get("loading") and not st.get("paused", True):
+            song = (st.get("artist"), st.get("title"))
+            if song != self.song:  # a new song starts calm
+                self.song, self.until, self.slow = song, 0, None
+                self.ready = now + 8
+            path = st.get("file")
+            if path and shutil.which("ffmpeg"):
+                if path not in self.files:
+                    self.files[path] = None
+                    threading.Thread(target=self.analyse, args=(path,), daemon=True).start()
+            if path and self.files.get(path) is not None:
+                on = any(a <= st["pos"] < b for a, b in self.files[path])
+            elif raw:
+                on = self.live(raw, now)
+        step = min(0.2, now - self.stamp)
+        self.stamp = now
+        self.level = max(0.0, min(1.0, self.level + (step * 3 if on else -step)))
+        return self.level
+
+
+def hype_effects(c, bands, level):
+    """Fireworks, streaks from the middle and a glowing frame. No full-screen flashing."""
+    t, w, h = time.monotonic(), c.cols * 2, c.rows * 4
+    bass = min(1, sum(bands[:8]) / 8 * 1.5)
+    for i in range(int(70 * level)):  # streaks
+        angle, age = i * 2.39996, (t * (0.7 + i % 5 * 0.12) + i * 0.137) % 1
+        for tail in range(4):
+            r = max(0, age - tail * 0.018)
+            c.dot(int(w / 2 + math.cos(angle) * r * w * 0.6),
+                  int(h / 2 + math.sin(angle) * r * h * 0.7), mix(i % 9 / 8, 0.4 + r * 0.6))
+    for b in range(5):  # bursts
+        clock = t / 1.3 + b / 5
+        turn, age = int(clock), clock % 1
+        x = w * (0.12 + (turn * 0.618 + b * 0.21) % 0.76)
+        y = h * (0.12 + (turn * 0.367 + b * 0.43) % 0.55)
+        for k in range(int(36 * level)):
+            angle = k * math.tau / 36
+            r = age * min(w, h) * (0.3 if k % 2 else 0.2)
+            c.dot(int(x + r * math.cos(angle)), int(y + r * math.sin(angle) + age * age * 8),
+                  mix((b + k % 3) / 6, 1 - age * 0.7))
+    depth = int(level * (2 + bass * 6))  # frame
+    for d in range(depth):
+        colour = mix(d / 8, 1 - d / 10)
+        for x in range(d % 2, w, 2):
+            c.dot(x, d, colour)
+            c.dot(x, h - 1 - d, colour)
+        for y in range(d % 2, h, 2):
+            c.dot(d, y, colour)
+            c.dot(w - 1 - d, y, colour)
+
+
 # ---- styles -------------------------------------------------------------
 # Put your own in styles.py beside this script.
 # A text style draws the current line and returns how many rows it used
@@ -1505,6 +1630,13 @@ def no_bars(c, bands, mid):
     pass
 
 
+# the edit presets' parts are ordinary styles, so each can be used by itself
+for _preset in edit.PRESETS:
+    text_style(_preset)(edit.TEXTS[_preset])
+    _name, _draw = edit.EFFECT_NAMES[_preset]
+    effect(_name)(functools.partial(_draw, mix=mix))
+
+
 def load_user_styles():
     path = os.path.join(HERE, "styles.py")
     if not os.path.exists(path):
@@ -1518,10 +1650,10 @@ def load_user_styles():
 
 
 DEFAULTS = {"theme": "cover", "text": "yatra", "bars": "silk",
-            "video": "off", "brightness": "40%", "view": "lyrics", "background": "none", "picture": "per song", "lyrics": "auto", "preload": True, "autoplay": False, "effect": "motes", "neighbours": True, "progress": True, "hints": True, "simple": False}
-MENU = (("simple", "Simple mode"), ("theme", "Theme"), ("view", "Centre"), ("text", "Lyric style"), ("bars", "Spectrum"),
+            "video": "off", "brightness": "40%", "view": "lyrics", "background": "none", "picture": "per song", "lyrics": "auto", "preload": True, "autoplay": False, "effect": "motes", "neighbours": True, "progress": True, "hints": True, "simple": False, "dj": False, "edit": "off"}
+MENU = (("simple", "Simple mode"), ("edit", "Edit mode"), ("theme", "Theme"), ("view", "Centre"), ("text", "Lyric style"), ("bars", "Spectrum"),
         ("lyrics", "Lyrics from"),
-        ("effect", "Effect"), ("background", "Background image"), ("picture", "Picture"),
+        ("effect", "Effect"), ("dj", "DJ mode"), ("background", "Background image"), ("picture", "Picture"),
         ("video", "Background video"), ("brightness", "Background brightness"),
         ("preload", "Preload next song"), ("autoplay", "Autoplay new songs"), ("neighbours", "Previous / next line"),
         ("progress", "Progress bar"), ("hints", "Key hints"), (None, "Reset to defaults"))
@@ -1555,9 +1687,11 @@ def add_picture(path):
 
 
 def options(key):
+    if key == "edit":
+        return ["off", *edit.PRESETS]
     if key == "picture":
         return ["per song", *picture_names()]
-    tables = {"view": ("lyrics", "circle", "nothing"), "lyrics": PROVIDERS, "theme": THEMES, "effect": EFFECTS, "background": ("none", "album art", "generative", "pictures"), "text": TEXT_STYLES, "bars": BAR_STYLES,
+    tables = {"view": ("lyrics", "circle", "nothing"), "lyrics": PROVIDERS, "theme": THEMES, "effect": EFFECTS, "background": ("none", "album art", "generative", "pictures", *edit.PRESETS), "text": TEXT_STYLES, "bars": BAR_STYLES,
               "video": ("off", "same upload", "music video"),
               "brightness": ("25%", "40%", "60%")}
     return list(tables[key]) if key in tables else [True, False]
@@ -2329,24 +2463,49 @@ def render_simple(st, lyr, offset, typing, styles, lib, prompt):
     sys.stdout.flush()
 
 
-def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, picture=None, covers=None, art=None, cover_layer=None):
+def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, picture=None, covers=None, art=None, cover_layer=None, hype=0):
     cols, rows = shutil.get_terminal_size()
     c = Canvas(cols, rows)
+    c.bands = bands
     use_inks(styles.choice["theme"])
     if styles.choice["background"] != "none" or (st and styles.choice["video"] != "off"):  # readable greys
         global GREY, UNLIT
         GREY, UNLIT = (tuple((a + 2 * b) // 3 for a, b in zip(ink, WHITE)) for ink in (GREY, UNLIT))
     grey, white = GREY, WHITE
     fixed = bool(THEMES.get(styles.choice["theme"]))
-    styles.draw("effect", EFFECTS, "motes", c, bands)
+    # edit mode takes over the screen, leaving your other choices as they were
+    preset = styles.choice["edit"]
+    editing = bool(preset != "off" and st and not st.get("loading") and lyr)
+    if editing:
+        EFFECTS[edit.EFFECT_NAMES[preset][0]](c, bands)
+    else:
+        styles.draw("effect", EFFECTS, "motes", c, bands)
+    if hype:
+        hype_effects(c, bands, hype)
+        bands = [min(1, v * (1 + 0.4 * hype)) for v in bands]
     view, round_art = styles.choice["view"], ""
+    if editing:
+        view = "edit"
     if view != "circle" or not st or st.get("loading"):
         round_art = cover_layer.draw(None, 0, 0) if cover_layer else ""
+    if not editing and (view != "circle" or not st or st.get("loading")):
         styles.draw("bars", BAR_STYLES, "silk", c, bands, rows - 7)
     top_h = rows - 13  # lyric area between header and spectrum
     mid = 3 + top_h // 2
 
-    if not st:
+    if editing:
+        lines, synced, _ = lyr
+        i, line = current_line(lines, synced, st, offset, rows // 2, rows)
+        TEXT_STYLES[preset](c, line)
+        if len(line.text.split()) > 1 and preset != "romance":  # the whole line, to read
+            c.text(rows - max(2, rows // 9) - 2, line.text[:max(1, cols - 8)], (225, 225, 235))
+        title = clean(st["title"])
+        if st.get("artist"):
+            title = f"{st['artist']} · {title}"
+        if st.get("paused"):
+            title = "paused · " + title
+        edit.letterbox(c, title, mix)
+    elif not st:
         below = mid + 9 if wordmark(c, mid - 1, fixed) else mid
         c.text(below, "nothing playing, press / to pick a song", grey)
     else:
@@ -2387,7 +2546,7 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
             c.text(rows - 2, info, grey)
 
     hint = ""
-    if styles.choice["hints"]:
+    if styles.choice["hints"] and not editing:
         queued = f" ({len(lib.queue)})" if lib.queue else ""
         hint = (f"? help  / play  f search  o my files  a add  + save  d download  n next  u queue{queued}  p lists  i taste  "
                 "space pause  m simple  , settings  q quit")
@@ -2403,6 +2562,12 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
     if video:
         mode = styles.choice["video"]
         frame = video.get(video_target(st, mode), st["pos"] if st and "pos" in st else 0, size, dim)
+    look = preset if editing else styles.choice["background"]
+    if not frame and covers and look in edit.PRESETS:
+        url = (st or {}).get("art") or ""
+        covers.fetch(url)
+        data = EDIT_BACKDROP.frame(look, covers.images.get(url), url, size, dim, bands)
+        frame = (data, *size) if data else None
     if not frame and covers and styles.choice["background"] == "album art":  # or video loading
         url = (st or {}).get("art") or ""
         covers.fetch(url)
@@ -2426,6 +2591,9 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
         c.pixels = frame[0]
     sys.stdout.write("\x1b[?2026h\x1b[H" + image + round_art + "\x1b[H" + c.output() + "\x1b[?2026l")
     sys.stdout.flush()
+
+
+EDIT_BACKDROP = edit.Backdrop()
 
 
 def heard_song(mpv, st, pick):
@@ -2453,6 +2621,7 @@ def main():
     parser.add_argument("-b", "--bars", choices=BAR_STYLES, help="bar style")
     parser.add_argument("--theme", choices=THEMES, help="colour theme")
     parser.add_argument("-s", "--simple", action="store_true", help="plain text, no visuals")
+    parser.add_argument("-e", "--edit", choices=("off", *edit.PRESETS), help="edit preset")
     parser.add_argument("-p", "--playlist", help="play a saved playlist")
     parser.add_argument("--import", dest="import_file", metavar="FILE",
                         help="import a Spotify CSV or a text list, then exit")
@@ -2552,6 +2721,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
     spectrum, video, art = None, Video(), Generative()
+    hype = Hype()
     kitty = os.environ.get("KITTY_WINDOW_ID") or "kitty" in os.environ.get("TERM", "")
     picture = Picture() if kitty and not os.environ.get("TMUX") else None  # tmux eats images
     cover_layer = Picture(7350, -1073741825, 32) if picture else None  # above the background
@@ -2563,6 +2733,8 @@ def main():
         styles = Styles(opts.text, opts.bars, style_error, opts.theme)
         if opts.simple:
             styles.choice["simple"] = True
+        if opts.edit:
+            styles.choice["edit"], styles.choice["simple"] = opts.edit, False
         sys.stdout.write("\x1b[?1049h\x1b[?25l")
         while True:
             mpv.tick()
@@ -2641,7 +2813,8 @@ def main():
                 key = (provider, st["artist"], st["title"])
                 if key != last_key:
                     last_key, offset = key, offsets.get(song_key(*key[1:]), 0.0)
-                if key not in cache and (styles.choice["simple"] or styles.choice["view"] == "lyrics"):
+                if key not in cache and (styles.choice["simple"] or styles.choice["view"] == "lyrics"
+                                     or styles.choice["edit"] != "off"):
                     cache[key] = None
                     artist = st["artist"]
                     threading.Thread(target=fetch, daemon=True, args=(
@@ -2665,8 +2838,11 @@ def main():
                 render_simple(st, lyr, offset, typing, styles, lib, prompt)
             else:
                 covers.update(st.get("art") if st else "", (THEMES.get(styles.choice["theme"]) or [None])[0])
-                render(st, lyr, offset, typing, spectrum.bands(playing), styles, lib, prompt,
-                       video, picture, covers, art, cover_layer)
+                bands = spectrum.bands(playing)
+                heard = spectrum.raw if spectrum.proc and spectrum.proc.poll() is None else None
+                strength = hype.update(st, heard) if styles.choice["dj"] else 0
+                render(st, lyr, offset, typing, bands, styles, lib, prompt,
+                       video, picture, covers, art, cover_layer, strength)
 
             if not select.select([fd], [], [], 0.03)[0]:
                 continue
@@ -2741,6 +2917,12 @@ def main():
                 lib.open("queue" if data == "u" else "lists")
             elif data == "t":
                 styles.cycle("text", TEXT_STYLES)
+            elif data == "e":
+                if styles.choice["simple"]:
+                    styles.cycle("simple")  # simple mode would hide the edit
+                    styles.choice["edit"] = "off"
+                styles.cycle("edit")
+                lib.say(f"edit: {styles.choice['edit']}  (e for next)")
             elif data == "m":
                 styles.cycle("simple")
             elif data == "v":

@@ -30,6 +30,7 @@ Everything stays in one folder:
     lahar/
       lahar.py      the program
       recommend.py  autoplay and your taste profile
+      edit.py       edit mode
       taste.db      what it has learned about you (created when you play)
       styles.py     your own styles (optional)
       README.md
@@ -76,6 +77,7 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 | `b` | next bar style |
 | `v` | lyrics, circle or nothing in the centre |
 | `m` | switch between simple and full view |
+| `e` | next edit preset, or off |
 | `,` | settings menu (up/down to move, left/right to change, esc to close) |
 | `s` | stop playback started by lahar |
 | `q` | quit |
@@ -172,6 +174,27 @@ well). Then open settings (`,`), set "Background image" to `pictures`, and pick
 one under "Picture", or `per song` to give each song its own. This needs
 `python-pillow` and looks best in kitty.
 
+## Edit mode
+
+Off by default. Press `e` to step through the presets, start with
+`lahar --edit mass` (or `-e "feel good"`), or choose one under "Edit mode" in
+settings. A preset replaces the lyric style, effect, spectrum and background,
+and your own choices come back when you turn it off.
+
+| Preset | Lyric style | Effect | Background |
+|---|---|---|---|
+| `mass` | huge gold slams | `embers` | orange and red, hits hard |
+| `phonk` | torn, split colours | `neon grid` | purple, scan lines |
+| `feel good` | bouncing words | `confetti` | warm and bright |
+| `romance` | italic serif, written on | `hearts` | soft pink, slow |
+
+Each part also works by itself: the lyric styles, effects and backgrounds are
+ordinary choices in settings. To add a preset, see `PRESETS` in `edit.py`.
+
+Word timing is estimated, so it can be slightly off. Big lettering and pictures
+need `python-pillow`, the bass reaction needs `cava`, and it looks best in
+kitty. `mass` and `phonk` have fast movement and shaking.
+
 ## Centre view
 
 Press `v`, or change "Centre" in settings:
@@ -218,6 +241,14 @@ are hearing; plain audio uploads only have a still cover there. `music video`
 searches for the music video instead, which may not line up with the audio.
 kitty shows a full image behind the text; other terminals show coloured cells.
 It uses extra data and CPU.
+
+## DJ mode
+
+Off by default; turn on "DJ mode" in settings (`,`). At a song's most intense parts, lahar adds fireworks, streaks, a glowing frame
+and taller bars. For files on your computer it reads the audio first (needs
+`ffmpeg`), so the effects land on time. For streams and other players it reacts as the
+music gets louder, which needs `cava`. Leave it off if you'd rather not
+have fast movement.
 
 ## Effects and background image
 
