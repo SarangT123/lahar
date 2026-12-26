@@ -3,3 +3,5 @@ taste.db
 taste.db-journal
 taste-export.json
 __pycache__/
+backgrounds/*
+!backgrounds/.gitkeep

@@ -135,7 +135,8 @@ def reason(weights, feats, mark):
 # ---- candidates ------------------------------------------------------------
 def ytdlp(target, limit):
     out = subprocess.run(
-        ["yt-dlp", "--quiet", "--no-warnings", "--flat-playlist", "--playlist-end", str(limit),
+        ["yt-dlp", "--quiet", "--no-warnings", "--flat-playlist", "--yes-playlist",
+         "--playlist-end", str(limit),
          "-J", "--", target], capture_output=True, text=True, timeout=45)
     if out.returncode:
         raise OSError((out.stderr.strip().splitlines() or ["yt-dlp failed"])[-1])
@@ -172,14 +173,21 @@ def gather(seeds, mixes):
     return list(songs.values())
 
 
-def playable(song, snap):
+def rejected(song, snap):
+    """Why this candidate can't be used, or "" if it can."""
     if song["skey"] in snap["recent"] or song["vid"] in snap["recent_ids"]:
-        return False
+        return "heard recently"
     if song["duration"] and not 60 <= song["duration"] <= 600:
-        return False
+        return "too short or too long"
     title, asked = song["raw"].lower(), " ".join(snap["asked"])
-    return not any(re.search(rf"\b{v}\b", title) and not re.search(rf"\b{v}\b", asked)
-                   for v in VERSIONS)
+    if any(re.search(rf"\b{v}\b", title) and not re.search(rf"\b{v}\b", asked)
+           for v in VERSIONS):
+        return "live, remix or other version"
+    return ""
+
+
+def playable(song, snap):
+    return not rejected(song, snap)
 
 
 def choose(songs, snap, rng=random):
@@ -221,15 +229,35 @@ def recommend(snap, cache, rng=random, run=ytdlp):
             mixes.append(fetch_mix(seed, cache, run))
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             problem = str(e)
-    pick = choose(gather(snap["seeds"], mixes), snap, rng)
-    if not pick:  # no Mix: fall back to songs you have finished before
+    songs = gather(snap["seeds"], mixes)
+    pick = choose(songs, snap, rng)
+    if not pick:  # no usable Mix: search for more by the same artists
+        found = []
+        for seed in snap["seeds"]:
+            query = seed["artist"] or seed["title"]
+            try:
+                found.append(run(f"ytsearch15:{query} songs", 15))
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                problem = str(e)
+        pick = choose(gather(snap["seeds"], found), snap, rng)
+        if pick:
+            pick["why"] = "found by searching (the Mix had nothing new)"
+    if not pick:  # fall back to songs you have finished before
         relaxed = dict(snap, recent=snap["spent"], recent_ids=set())
         pick = choose(snap["familiar"], relaxed, rng)
         if pick:
             pick["why"] = "a song you finished before (no new ones found)"
     if pick:
         return pick, ""
-    return None, f"autoplay found no song: {problem}" if problem else "autoplay found no new song"
+    if not snap["seeds"]:
+        why = "play a song first"
+    elif problem:
+        why = problem
+    elif not songs:
+        why = "YouTube returned an empty Mix"
+    else:
+        why = f"all {len(songs)} songs in the Mix were filtered out"
+    return None, f"autoplay found no new song: {why}"
 
 
 # ---- the log ---------------------------------------------------------------
@@ -487,3 +515,24 @@ class Autoplay:
             self.picks[found["line"]] = found
             self.tried.add(f"{artist_key(found['artist'])}|{title_key(found['title'])}")
         return found
+
+
+def diagnose(folder):
+    """python3 recommend.py: shows what autoplay gets from YouTube."""
+    snap, cache = Taste(folder).snapshot(), {}
+    if not snap["seeds"]:
+        return print("Nothing to start from: play a song in lahar for a while first.")
+    for seed in snap["seeds"]:
+        print(f"\nseed: {seed['artist']} - {seed['title']}\n  address: {seed['url'] or '(none)'}")
+        try:
+            songs = gather([seed], [fetch_mix(seed, cache)])
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            print(f"  error: {e}")
+            continue
+        print(f"  songs in Mix: {len(songs)}")
+        for song in songs:
+            print(f"    {rejected(song, snap) or 'usable':30} {song['raw']}")
+
+
+if __name__ == "__main__":
+    diagnose(os.path.dirname(os.path.realpath(__file__)))

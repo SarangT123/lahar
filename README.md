@@ -67,6 +67,7 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 | `[`, `]` | shift lyric timing by 0.25 s |
 | `t` | next text style |
 | `b` | next bar style |
+| `v` | lyrics, circle or nothing in the centre |
 | `,` | settings menu (up/down to move, left/right to change, esc to close) |
 | `s` | stop playback started by lahar |
 | `q` | quit |
@@ -131,6 +132,28 @@ the album art, `terminal` uses your terminal's colours, and `lahar`, `mocha`,
 `gruvbox`, `nord`, `tokyo` and `mono` are fixed. Add your own in `styles.py`:
 
     theme("sunset", [(255, 95, 109), (255, 195, 113), (162, 102, 180)])
+
+## Background pictures
+
+Use your own images. Add them with
+
+    lahar --add-picture ~/Pictures/beach.jpg
+
+or copy `.jpg`, `.png` or `.webp` files into `backgrounds/` (1920x1200 works
+well). Then open settings (`,`), set "Background image" to `pictures`, and pick
+one under "Picture", or `per song` to give each song its own. This needs
+`python-pillow` and looks best in kitty.
+
+## Centre view
+
+Press `v`, or change "Centre" in settings:
+
+- `lyrics`: synced lyrics (the default)
+- `circle`: a round visualizer with the album art in the middle
+- `nothing`: leaves the middle empty
+
+The album art needs `python-pillow`. To clear the screen further, turn off the
+spectrum, effect, progress bar and key hints in settings.
 
 ## Queue and playlists
 

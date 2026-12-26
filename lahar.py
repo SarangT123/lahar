@@ -540,6 +540,21 @@ class Covers:
             self.cache[url] = None
             threading.Thread(target=self.load, args=(url,), daemon=True).start()
 
+    def picture(self, name, size, dim):
+        """One of your pictures, cropped to fit and darkened, as RGB bytes, or None."""
+        key = (name, size, dim)
+        if self.made[0] != key:
+            try:
+                from PIL import ImageEnhance, ImageOps, ImageStat
+                with Image.open(os.path.join(HERE, "backgrounds", name)) as f:
+                    img = ImageOps.fit(f.convert("RGB"), size, Image.LANCZOS)
+                light = max(1, ImageStat.Stat(img.convert("L")).mean[0])
+                level = min(dim / 100, dim * 1.4 / light)
+                self.made = key, ImageEnhance.Brightness(img).enhance(level).tobytes()
+            except Exception:
+                self.made = key, None  # unreadable file: no background
+        return self.made[1]
+
     def backdrop(self, url, size, dim):
         """The cover, blurred and darkened, as RGB bytes. Plain colour without one."""
         img = self.images.get(url)
@@ -681,33 +696,34 @@ def video_target(st, mode):
 class Picture:
     """Shows frames under the text using kitty's graphics protocol."""
 
-    def __init__(self):
+    def __init__(self, base=7340, z=-1073741826, depth=24):
         self.last, self.id = None, 0
+        self.base, self.z, self.depth = base, z, depth  # depth 32 has transparency
 
-    def draw(self, frame, cols, rows):
-        """Returns the escape codes needed, if any."""
+    def draw(self, frame, cols, rows, at=None):
+        """Returns the escape codes needed, if any. at: the top left cell."""
         if frame is None:
             return self.clear()
         data, w, h = frame
-        if (data, cols, rows) == self.last:
+        if (data, cols, rows, at) == self.last:
             return ""
-        old, self.id, self.last = self.id, self.id % 2 + 1, (data, cols, rows)
+        old, self.id, self.last = self.id, self.id % 2 + 1, (data, cols, rows, at)
         payload = base64.standard_b64encode(zlib.compress(data, 1)).decode()
         parts = [payload[i:i + 4096] for i in range(0, len(payload), 4096)]
-        out = []
+        out = ["\x1b[%d;%dH" % (at[1] + 1, at[0] + 1)] if at else []
         for i, part in enumerate(parts):
-            keys = (f"a=T,f=24,o=z,s={w},v={h},i={7340 + self.id},c={cols},r={rows},"
-                    "z=-1073741825,C=1,q=2,") if not i else ""
+            keys = (f"a=T,f={self.depth},o=z,s={w},v={h},i={self.base + self.id},c={cols},r={rows},"
+                    f"z={self.z},C=1,q=2,") if not i else ""
             out.append(f"\x1b_G{keys}m={int(i < len(parts) - 1)};{part}\x1b\\")
         if old:
-            out.append(f"\x1b_Ga=d,d=I,i={7340 + old},q=2\x1b\\")
+            out.append(f"\x1b_Ga=d,d=I,i={self.base + old},q=2\x1b\\")
         return "".join(out)
 
     def clear(self):
         if not self.last:
             return ""
         self.last = None
-        return "".join(f"\x1b_Ga=d,d=I,i={7340 + n},q=2\x1b\\" for n in (1, 2))
+        return "".join(f"\x1b_Ga=d,d=I,i={self.base + n},q=2\x1b\\" for n in (1, 2))
 
 
 class Generative:
@@ -776,6 +792,7 @@ class Canvas:
         self.cells = [[(" ", None, False)] * cols for _ in range(rows)]
         self.dots = {}
         self.pixels, self.solid = None, set()  # video behind, cells covering it
+        self.art = {}  # cell -> (top, bottom) colours, None where see-through
 
     def dot(self, x, y, colour):
         cx, cy = x // 2, y // 4
@@ -810,7 +827,17 @@ class Canvas:
             out, last = [], None
             for x, (ch, colour, bold) in enumerate(row):
                 back = (24, 24, 34) if (x, y) in self.solid else None
-                if px and not back:
+                if (x, y) in self.art and not back and ch == " ":
+                    top, low = self.art[x, y]
+                    if px:
+                        i = (y * 2 * self.cols + x) * 3
+                        top = top or tuple(px[i:i + 3])
+                        low = low or tuple(px[i + self.cols * 3:i + self.cols * 3 + 3])
+                    if top:
+                        ch, colour, back = "▀", top, low
+                    elif low:
+                        ch, colour = "▄", low
+                elif px and not back:
                     i = (y * 2 * self.cols + x) * 3
                     top, low = px[i:i + 3], px[i + self.cols * 3:i + self.cols * 3 + 3]
                     if ch == " ":  # two pixels per empty cell
@@ -1225,17 +1252,46 @@ def load_user_styles():
 
 
 DEFAULTS = {"theme": "cover", "text": "yatra", "bars": "silk",
-            "video": "off", "brightness": "40%", "background": "none", "lyrics": "auto", "preload": True, "autoplay": False, "effect": "motes", "neighbours": True, "progress": True, "hints": True}
-MENU = (("theme", "Theme"), ("text", "Lyric style"), ("bars", "Spectrum"),
+            "video": "off", "brightness": "40%", "view": "lyrics", "background": "none", "picture": "per song", "lyrics": "auto", "preload": True, "autoplay": False, "effect": "motes", "neighbours": True, "progress": True, "hints": True}
+MENU = (("theme", "Theme"), ("view", "Centre"), ("text", "Lyric style"), ("bars", "Spectrum"),
         ("lyrics", "Lyrics from"),
-        ("effect", "Effect"), ("background", "Background image"),
+        ("effect", "Effect"), ("background", "Background image"), ("picture", "Picture"),
         ("video", "Background video"), ("brightness", "Background brightness"),
         ("preload", "Preload next song"), ("autoplay", "Autoplay new songs"), ("neighbours", "Previous / next line"),
         ("progress", "Progress bar"), ("hints", "Key hints"), (None, "Reset to defaults"))
 
 
+def picture_names():
+    """The image files in backgrounds/."""
+    try:
+        return sorted(f for f in os.listdir(os.path.join(HERE, "backgrounds"))
+                      if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp")))
+    except OSError:
+        return []
+
+
+def add_picture(path):
+    """Copy one of your images into backgrounds/. Returns the name it got."""
+    path = os.path.expanduser(path.strip().strip("'\""))
+    stem, ext = os.path.splitext(os.path.basename(path))
+    if ext.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+        raise ValueError("use a .jpg, .png or .webp image")
+    if Image:
+        with Image.open(path) as img:
+            img.verify()
+    folder = os.path.join(HERE, "backgrounds")
+    os.makedirs(folder, exist_ok=True)
+    name, n = stem + ext, 2
+    while os.path.exists(os.path.join(folder, name)):
+        name, n = f"{stem} {n}{ext}", n + 1
+    shutil.copyfile(path, os.path.join(folder, name))
+    return name
+
+
 def options(key):
-    tables = {"lyrics": PROVIDERS, "theme": THEMES, "effect": EFFECTS, "background": ("none", "album art", "generative"), "text": TEXT_STYLES, "bars": BAR_STYLES,
+    if key == "picture":
+        return ["per song", *picture_names()]
+    tables = {"view": ("lyrics", "circle", "nothing"), "lyrics": PROVIDERS, "theme": THEMES, "effect": EFFECTS, "background": ("none", "album art", "generative", "pictures"), "text": TEXT_STYLES, "bars": BAR_STYLES,
               "video": ("off", "same upload", "music video"),
               "brightness": ("25%", "40%", "60%")}
     return list(tables[key]) if key in tables else [True, False]
@@ -1814,16 +1870,66 @@ def draw_library(c, lib):
                    "none yet, press n to make one")
 
 
+ROUND = {}  # (cover address, size) -> the round image and its bytes
+
+
+def round_cover(url, img, size):
+    """The middle square of a cover, cut into a circle, as (RGBA image, bytes)."""
+    if (url, size) not in ROUND:
+        from PIL import ImageDraw, ImageOps
+        art = ImageOps.fit(img, (size, size), Image.LANCZOS).convert("RGBA")
+        mask = Image.new("L", (size * 4, size * 4), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+        art.putalpha(mask.resize((size, size), Image.LANCZOS))  # smooth edge
+        if len(ROUND) >= 8:
+            ROUND.clear()
+        ROUND[url, size] = art, art.tobytes()
+    return ROUND[url, size]
+
+
+def draw_circle(c, st, bands, covers, layer):
+    """A ring of spectrum spokes around the album art.
+    Returns the escape codes for kitty, if it is drawing the art."""
+    space = c.rows - 8  # between the title and the progress bar
+    radius = min(space * 2, c.cols - 2)  # in dots, which are square
+    high = max(2, int(radius * 0.62) // 2)  # the art, in cells
+    wide = high * 2
+    x0, y0 = (c.cols - wide) // 2, max(0, 3 + (space - high) // 2)
+    cx, cy = x0 * 2 + wide - 0.5, y0 * 4 + high * 2 - 0.5
+    inner = high * 2 + 3
+    for n in range(96):
+        angle = 2 * math.pi * n / 96
+        u = 1 - abs(n / 48 - 1)  # both halves match: low at the top, high below
+        reach = 1 + level(bands, u) * max(0, radius - inner)
+        for step in range(int(reach) + 1):
+            r = inner + step
+            c.dot(round(cx + r * math.sin(angle)), round(cy - r * math.cos(angle)), mix(u))
+    url = (st or {}).get("art") or ""
+    img = covers.images.get(url) if covers else None
+    if not img:
+        c.text(y0 + high // 2, "♪", mix(0.5), True)
+        return layer.draw(None, 0, 0) if layer else ""
+    if layer:
+        return layer.draw((round_cover(url, img, 480)[1], 480, 480), wide, high, (x0, y0))
+    art = round_cover(url, img, wide)[0].load()  # one pixel per half cell
+    for y in range(high):
+        for x in range(wide):
+            top, low = art[x, y * 2], art[x, y * 2 + 1]
+            if 0 <= x0 + x < c.cols and 0 <= y0 + y < c.rows:
+                c.art[x0 + x, y0 + y] = tuple(p[:3] if p[3] > 127 else None for p in (top, low))
+    return ""
+
+
 def draw_menu(c, styles):
     rows = []
     for key, label in MENU:
         v = styles.choice[key] if key else ""
-        v = ("on" if v else "off") if isinstance(v, bool) else v[:14]
+        v = ("on" if v else "off") if isinstance(v, bool) else os.path.splitext(v)[0][:14]
         rows.append((label, v))
     draw_panel(c, "settings", rows, styles.row, ["↑↓ move   ←→ change   esc close"], swatch=True)
 
 
-def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, picture=None, covers=None, art=None):
+def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, picture=None, covers=None, art=None, cover_layer=None):
     cols, rows = shutil.get_terminal_size()
     c = Canvas(cols, rows)
     use_inks(styles.choice["theme"])
@@ -1833,7 +1939,10 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
     grey, white = GREY, WHITE
     fixed = bool(THEMES.get(styles.choice["theme"]))
     styles.draw("effect", EFFECTS, "motes", c, bands)
-    styles.draw("bars", BAR_STYLES, "silk", c, bands, rows - 7)
+    view, round_art = styles.choice["view"], ""
+    if view != "circle" or not st or st.get("loading"):
+        round_art = cover_layer.draw(None, 0, 0) if cover_layer else ""
+        styles.draw("bars", BAR_STYLES, "silk", c, bands, rows - 7)
     top_h = rows - 13  # lyric area between header and spectrum
     mid = 3 + top_h // 2
 
@@ -1848,6 +1957,10 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
         if st.get("loading"):
             below = mid + 9 if wordmark(c, mid - 1, fixed) else mid
             c.text(below, "loading" + "." * (int(time.time() * 3) % 4), grey)
+        elif view == "circle":
+            round_art = draw_circle(c, st, bands, covers, cover_layer)
+        elif view == "nothing":
+            pass
         elif lyr is None:
             c.text(mid, "fetching lyrics...", grey)
         else:
@@ -1894,6 +2007,8 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
         c.text(0, styles.error[:cols], (240, 130, 130))
     elif time.monotonic() < lib.until:
         c.text(0, fit(lib.message, cols), mix(1))
+    elif styles.choice["background"] == "pictures" and not picture_names():
+        c.text(0, fit("no pictures yet: lahar --add-picture FILE", cols), grey)
     if typing is None:
         if styles.choice["hints"]:
             queued = f" ({len(lib.queue)})" if lib.queue else ""
@@ -1916,6 +2031,13 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
         url = (st or {}).get("art") or ""
         covers.fetch(url)
         frame = (covers.backdrop(url, size, dim), *size)
+    if not frame and covers and Image and styles.choice["background"] == "pictures":
+        names, name = picture_names(), styles.choice["picture"]
+        if names:
+            if name not in names:  # per song: the same song always gets the same picture
+                name = names[zlib.crc32((st or {}).get("title", "").encode()) % len(names)]
+            data = covers.picture(name, size, dim)
+            frame = (data, *size) if data else None
     if not frame and art and styles.choice["background"] == "generative":
         art.listen((st or {}).get("title", ""), bands, bool(st) and not st.get("paused", True))
         # kitty smooths a tiny image up to full size, which keeps this cheap
@@ -1926,7 +2048,7 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
         image = picture.draw(frame, cols, rows)
     elif frame and frame[1:] == size:
         c.pixels = frame[0]
-    sys.stdout.write("\x1b[?2026h\x1b[H" + image + "\x1b[H" + c.output() + "\x1b[?2026l")
+    sys.stdout.write("\x1b[?2026h\x1b[H" + image + round_art + "\x1b[H" + c.output() + "\x1b[?2026l")
     sys.stdout.flush()
 
 
@@ -1957,8 +2079,17 @@ def main():
     parser.add_argument("-p", "--playlist", help="play a saved playlist")
     parser.add_argument("--import", dest="import_file", metavar="FILE",
                         help="import a Spotify CSV or a text list, then exit")
+    parser.add_argument("--add-picture", metavar="FILE", nargs="+",
+                        help="add your own background images, then exit")
     parser.add_argument("song", nargs="*", help="song to search for and play")
     opts = parser.parse_args()
+    if opts.add_picture:
+        for path in opts.add_picture:
+            try:
+                print(f"added {add_picture(path)}")
+            except Exception as e:
+                sys.exit(f"lahar: can't add {path}: {e}")
+        return
     if opts.import_file:
         try:
             name, n = import_playlist(opts.import_file)
@@ -2004,6 +2135,7 @@ def main():
     spectrum, video, art = None, Video(), Generative()
     kitty = os.environ.get("KITTY_WINDOW_ID") or "kitty" in os.environ.get("TERM", "")
     picture = Picture() if kitty and not os.environ.get("TMUX") else None  # tmux eats images
+    cover_layer = Picture(7350, -1073741825, 32) if picture else None  # above the background
     try:
         tty.setcbreak(fd)
         query_theme(fd)
@@ -2081,13 +2213,13 @@ def main():
                 key = (provider, st["artist"], st["title"])
                 if key != last_key:
                     last_key, offset = key, 0.0
-                if key not in cache:
+                if key not in cache and styles.choice["view"] == "lyrics":
                     cache[key] = None
                     artist = st["artist"]
                     threading.Thread(target=fetch, daemon=True, args=(
                         key, artist, st["title"], st["dur"], st["query"], st.get("url", ""),
                         None, provider)).start()
-                lyr = cache[key]
+                lyr = cache.get(key)
             # for mpv, keep the words that found the song, so it plays the same again
             lib.current = ""
             if st and st.get("source", "mpv") == "mpv":
@@ -2100,7 +2232,7 @@ def main():
             playing = bool(st) and not st.get("paused", True)
             covers.update(st.get("art") if st else "", (THEMES.get(styles.choice["theme"]) or [None])[0])
             render(st, lyr, offset, typing, spectrum.bands(playing), styles, lib, prompt,
-                   video, picture, covers, art)
+                   video, picture, covers, art, cover_layer)
 
             if not select.select([fd], [], [], 0.03)[0]:
                 continue
@@ -2151,6 +2283,8 @@ def main():
                 lib.open("queue" if data == "u" else "lists")
             elif data == "t":
                 styles.cycle("text", TEXT_STYLES)
+            elif data == "v":
+                styles.cycle("view")
             elif data == "b":
                 styles.cycle("bars", BAR_STYLES)
             elif data == "s":
@@ -2181,7 +2315,7 @@ def main():
         taste.end("quit")
         video.close()
         if picture:
-            sys.stdout.write(picture.clear())
+            sys.stdout.write(picture.clear() + cover_layer.clear())
         loader.close()
         lib.stop_search()
         mpv.stop()
