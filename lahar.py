@@ -1252,8 +1252,8 @@ def load_user_styles():
 
 
 DEFAULTS = {"theme": "cover", "text": "yatra", "bars": "silk",
-            "video": "off", "brightness": "40%", "view": "lyrics", "background": "none", "picture": "per song", "lyrics": "auto", "preload": True, "autoplay": False, "effect": "motes", "neighbours": True, "progress": True, "hints": True}
-MENU = (("theme", "Theme"), ("view", "Centre"), ("text", "Lyric style"), ("bars", "Spectrum"),
+            "video": "off", "brightness": "40%", "view": "lyrics", "background": "none", "picture": "per song", "lyrics": "auto", "preload": True, "autoplay": False, "effect": "motes", "neighbours": True, "progress": True, "hints": True, "simple": False}
+MENU = (("simple", "Simple mode"), ("theme", "Theme"), ("view", "Centre"), ("text", "Lyric style"), ("bars", "Spectrum"),
         ("lyrics", "Lyrics from"),
         ("effect", "Effect"), ("background", "Background image"), ("picture", "Picture"),
         ("video", "Background video"), ("brightness", "Background brightness"),
@@ -1929,6 +1929,86 @@ def draw_menu(c, styles):
     draw_panel(c, "settings", rows, styles.row, ["↑↓ move   ←→ change   esc close"], swatch=True)
 
 
+def current_line(lines, synced, st, offset, mid, height):
+    """The index of the line being sung, and what a text style needs to draw it."""
+    pos, dur = st["pos"] + offset, st["dur"]
+    i, frac = 0, 0.0
+    if lines and synced:
+        i = sum(t <= pos for t, _ in lines) - 1
+        if i >= 0:
+            start = lines[i][0]
+            end = lines[i + 1][0] if i + 1 < len(lines) else (dur or start + 5)
+            span = min(end - start, 1 + 0.09 * len(lines[i][1]))
+            frac = max(0, min(1, (pos - start) / max(span, 0.1)))
+    elif lines and dur:
+        i, frac = min(len(lines) - 1, max(0, int(pos / dur * len(lines)))), 1.0
+    now = lines[i][1] if lines and i >= 0 and lines[i][1] else "♪"
+    age = pos - lines[i][0] if synced and lines and i >= 0 else 1
+    return i, SimpleNamespace(text=now, frac=frac, age=max(0, age), mid=mid, height=height)
+
+
+def draw_overlays(c, styles, lib, typing, prompt, hint, grey):
+    """Panels, messages, and the search prompt or key hints."""
+    cols, rows = c.cols, c.rows
+    if lib.view:
+        draw_library(c, lib)
+    if styles.row is not None:
+        draw_menu(c, styles)
+    if styles.error:
+        c.text(0, styles.error[:cols], (240, 130, 130))
+    elif time.monotonic() < lib.until:
+        c.text(0, fit(lib.message, cols), mix(1))
+    elif styles.choice["background"] == "pictures" and not picture_names():
+        c.text(0, fit("no pictures yet: lahar --add-picture FILE", cols), grey)
+    if typing is None:
+        if hint:
+            c.text(rows - 1, fit(hint, cols), grey)
+    else:
+        c.text(rows - 1, f"{prompt} › {typing[-max(1, cols - len(prompt) - 5):]}█", mix(0), True)
+
+
+def render_simple(st, lyr, offset, typing, styles, lib, prompt):
+    """Title, lyrics and time in ordinary text. Nothing moves but the words."""
+    cols, rows = shutil.get_terminal_size()
+    c = Canvas(cols, rows)
+    use_inks(styles.choice["theme"])
+    grey, white = GREY, WHITE
+    mid = rows // 2
+
+    if not st:
+        c.text(mid, "nothing playing, press / to pick a song", grey)
+    else:
+        title = clean(st["title"])
+        if st.get("artist"):
+            title = f"{st['artist']} · {title}"
+        c.text(1, wrap(title, max(1, cols - 4))[0], mix(0.5), True)
+        if st.get("loading"):
+            c.text(mid, "loading...", grey)
+        elif lyr is None:
+            c.text(mid, "fetching lyrics...", grey)
+        else:
+            lines, synced, note = lyr
+            c.text(2, note, grey)
+            i, line = current_line(lines, synced, st, offset, mid, rows - 7)
+            half = plain_text(c, line)
+            if styles.choice["neighbours"]:
+                for y, j, colour in ((mid - half - 1, i - 1, grey), (mid + half + 1, i + 1, white)):
+                    if 0 <= j < len(lines) and 3 <= y < rows - 3:
+                        c.text(y, wrap(lines[j][1], max(1, cols - 6))[0], colour)
+        if not st.get("loading") and styles.choice["progress"]:
+            status = f"{fmt(st['pos'])} / {fmt(st['dur'])}"
+            if st["paused"]:
+                status += " · paused"
+            if offset:
+                status += f" · offset {offset:+.1f}s"
+            c.text(rows - 3, status, grey)
+
+    hint = "/ play  space pause  m full view  , settings  q quit" if styles.choice["hints"] else ""
+    draw_overlays(c, styles, lib, typing, prompt, hint, grey)
+    sys.stdout.write("\x1b[?2026h\x1b[H" + c.output() + "\x1b[?2026l")
+    sys.stdout.flush()
+
+
 def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, picture=None, covers=None, art=None, cover_layer=None):
     cols, rows = shutil.get_terminal_size()
     c = Canvas(cols, rows)
@@ -1966,20 +2046,7 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
         else:
             lines, synced, note = lyr
             c.text(2, note, grey)
-            pos, dur = st["pos"] + offset, st["dur"]
-            i, frac = 0, 0.0
-            if lines and synced:
-                i = sum(t <= pos for t, _ in lines) - 1
-                if i >= 0:
-                    start = lines[i][0]
-                    end = lines[i + 1][0] if i + 1 < len(lines) else (dur or start + 5)
-                    span = min(end - start, 1 + 0.09 * len(lines[i][1]))
-                    frac = max(0, min(1, (pos - start) / max(span, 0.1)))
-            elif lines and dur:
-                i, frac = min(len(lines) - 1, max(0, int(pos / dur * len(lines)))), 1.0
-            now = lines[i][1] if lines and i >= 0 and lines[i][1] else "♪"
-            age = pos - lines[i][0] if synced and lines and i >= 0 else 1
-            line = SimpleNamespace(text=now, frac=frac, age=max(0, age), mid=mid, height=top_h)
+            i, line = current_line(lines, synced, st, offset, mid, top_h)
             half = styles.draw("text", TEXT_STYLES, "yatra", c, line) or 1
             for y, j, colour in ((mid - half - 1, i - 1, grey), (mid + half + 1, i + 1, white)):
                 if styles.choice["neighbours"] and 0 <= j < len(lines) and 3 <= y < rows - 9:
@@ -1999,25 +2066,14 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
                 info += f" · offset {offset:+.1f}s"
             c.text(rows - 2, info, grey)
 
-    if lib.view:
-        draw_library(c, lib)
-    if styles.row is not None:
-        draw_menu(c, styles)
-    if styles.error:
-        c.text(0, styles.error[:cols], (240, 130, 130))
-    elif time.monotonic() < lib.until:
-        c.text(0, fit(lib.message, cols), mix(1))
-    elif styles.choice["background"] == "pictures" and not picture_names():
-        c.text(0, fit("no pictures yet: lahar --add-picture FILE", cols), grey)
-    if typing is None:
-        if styles.choice["hints"]:
-            queued = f" ({len(lib.queue)})" if lib.queue else ""
-            hint = (f"/ play  f search  a add  + save  n next  u queue{queued}  p lists  i taste  "
-                    "space pause  , settings  q quit")
-            c.text(rows - 1, fit(hint if width(hint) <= cols else
-                                 "/ play  f search  u queue  , settings  q quit", cols), grey)
-    else:
-        c.text(rows - 1, f"{prompt} › {typing[-max(1, cols - len(prompt) - 5):]}█", mix(0), True)
+    hint = ""
+    if styles.choice["hints"]:
+        queued = f" ({len(lib.queue)})" if lib.queue else ""
+        hint = (f"/ play  f search  a add  + save  n next  u queue{queued}  p lists  i taste  "
+                "space pause  m simple  , settings  q quit")
+        if width(hint) > cols:
+            hint = "/ play  f search  u queue  m simple  , settings  q quit"
+    draw_overlays(c, styles, lib, typing, prompt, hint, grey)
 
     frame, image = None, ""
     dim = int(styles.choice["brightness"][:-1])
@@ -2076,6 +2132,7 @@ def main():
     parser.add_argument("-t", "--text", choices=TEXT_STYLES, help="text style")
     parser.add_argument("-b", "--bars", choices=BAR_STYLES, help="bar style")
     parser.add_argument("--theme", choices=THEMES, help="colour theme")
+    parser.add_argument("-s", "--simple", action="store_true", help="plain text, no visuals")
     parser.add_argument("-p", "--playlist", help="play a saved playlist")
     parser.add_argument("--import", dest="import_file", metavar="FILE",
                         help="import a Spotify CSV or a text list, then exit")
@@ -2142,6 +2199,8 @@ def main():
         spectrum = Spectrum()
         covers = Covers()
         styles = Styles(opts.text, opts.bars, style_error, opts.theme)
+        if opts.simple:
+            styles.choice["simple"] = True
         sys.stdout.write("\x1b[?1049h\x1b[?25l")
         while True:
             mpv.tick()
@@ -2213,7 +2272,7 @@ def main():
                 key = (provider, st["artist"], st["title"])
                 if key != last_key:
                     last_key, offset = key, 0.0
-                if key not in cache and styles.choice["view"] == "lyrics":
+                if key not in cache and (styles.choice["simple"] or styles.choice["view"] == "lyrics"):
                     cache[key] = None
                     artist = st["artist"]
                     threading.Thread(target=fetch, daemon=True, args=(
@@ -2230,9 +2289,15 @@ def main():
             elif st:
                 lib.current = " - ".join(filter(None, (st["artist"], clean(st["title"]))))
             playing = bool(st) and not st.get("paused", True)
-            covers.update(st.get("art") if st else "", (THEMES.get(styles.choice["theme"]) or [None])[0])
-            render(st, lyr, offset, typing, spectrum.bands(playing), styles, lib, prompt,
-                   video, picture, covers, art, cover_layer)
+            if styles.choice["simple"]:
+                video.close()  # stop ffmpeg and take down any pictures
+                if picture:
+                    sys.stdout.write(picture.clear() + cover_layer.clear())
+                render_simple(st, lyr, offset, typing, styles, lib, prompt)
+            else:
+                covers.update(st.get("art") if st else "", (THEMES.get(styles.choice["theme"]) or [None])[0])
+                render(st, lyr, offset, typing, spectrum.bands(playing), styles, lib, prompt,
+                       video, picture, covers, art, cover_layer)
 
             if not select.select([fd], [], [], 0.03)[0]:
                 continue
@@ -2283,6 +2348,8 @@ def main():
                 lib.open("queue" if data == "u" else "lists")
             elif data == "t":
                 styles.cycle("text", TEXT_STYLES)
+            elif data == "m":
+                styles.cycle("simple")
             elif data == "v":
                 styles.cycle("view")
             elif data == "b":

@@ -68,9 +68,16 @@ To run it as `lahar` from anywhere, link it instead of copying it:
 | `t` | next text style |
 | `b` | next bar style |
 | `v` | lyrics, circle or nothing in the centre |
+| `m` | switch between simple and full view |
 | `,` | settings menu (up/down to move, left/right to change, esc to close) |
 | `s` | stop playback started by lahar |
 | `q` | quit |
+
+## Simple mode
+
+Press `m`, start with `lahar --simple` (or `-s`), or turn on "Simple mode" in
+settings. It shows the title, the lyrics in ordinary text and the time, with no
+spectrum, effects, backgrounds or album art.
 
 ## Styles
 
