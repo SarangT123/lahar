@@ -832,10 +832,17 @@ def mix(x, k=1.0):
 class Video:
     """Decodes a song's video with ffmpeg, following the music's position."""
     FPS = 12
+    TRIES, STALL, WAIT = 3, 20, 5  # attempts, seconds without a picture, pause between lookups
 
     def __init__(self):
         self.proc, self.spec, self.urls = None, None, {}
         self.frame, self.at, self.start, self.pos = None, None, 0, 0
+        self.fails, self.failed, self.opened, self.problem = {}, {}, 0, ""
+
+    def fail(self, target):
+        self.fails[target] = self.fails.get(target, 0) + 1
+        if self.fails[target] == self.TRIES:
+            self.problem = "video unavailable, switch it off and on to try again"
 
     def resolve(self, target):
         """Find the small video stream behind a page address or search (slow)."""
@@ -848,14 +855,21 @@ class Video:
             info = info["entries"][0] if "entries" in info else info
             self.urls[target] = info["url"], info.get("http_headers") or {}
         except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.TimeoutExpired):
+            self.failed[target] = time.monotonic()
             self.urls[target] = False
+            self.fail(target)
 
     def get(self, target, pos, size, dim):
         """The frame to show now as (bytes, width, height), or None."""
         if not target or not shutil.which("ffmpeg") or not shutil.which("yt-dlp"):
             self.close()
+            if not target:  # switched off: start afresh next time
+                self.urls = {k: v for k, v in self.urls.items() if v is not False}
+                self.fails.clear()
             return None
-        if target not in self.urls:
+        retry = (self.urls.get(target) is False and self.fails.get(target, 0) < self.TRIES
+                 and time.monotonic() - self.failed[target] > self.WAIT)
+        if target not in self.urls or retry:
             self.urls[target] = None
             threading.Thread(target=self.resolve, args=(target,), daemon=True).start()
         if not self.urls[target]:
@@ -867,7 +881,29 @@ class Video:
                                      and self.proc.poll() is None)
         if (target, size, dim) != self.spec or jumped:
             self.open(target, pos, size, dim)
+        elif self.broken():
+            self.fail(target)
+            tries = self.fails[target]
+            if tries < self.TRIES:
+                if tries > 1:  # the link itself may be bad or old: look it up again
+                    del self.urls[target]
+                    self.close()
+                else:
+                    self.open(target, pos, size, dim)
+            elif self.proc.poll() is None:
+                self.proc.kill()
+        if self.at is not None:
+            self.fails.pop(target, None)
         return (self.frame, *size) if self.frame else None
+
+    def broken(self):
+        """ffmpeg gave no picture, or died part way."""
+        if self.fails.get(self.spec[0], 0) >= self.TRIES:
+            return False
+        code = self.proc.poll()
+        if self.at is None:
+            return code is not None or time.monotonic() - self.opened > self.STALL
+        return code not in (None, 0)
 
     def open(self, target, pos, size, dim):
         keep = self.frame if self.spec == (target, size, dim) else None
@@ -885,6 +921,7 @@ class Video:
                 f"format=rgb24,lutrgb=r=val*{k}:g=val*{k}:b=val*{k}",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.opened = time.monotonic()
         threading.Thread(target=self.read, args=(self.proc, w * h * 3, self.start),
                          daemon=True).start()
 
@@ -2563,6 +2600,9 @@ def main():
             if taste.problem:
                 lib.say(taste.problem)
                 taste.problem = ""
+            if video.problem:
+                lib.say(video.problem)
+                video.problem = ""
             if not styles.choice["autoplay"]:
                 lib.drop_auto()
                 auto.take()
