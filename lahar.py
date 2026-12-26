@@ -2631,7 +2631,7 @@ def render(st, lyr, offset, typing, bands, styles, lib, prompt, video=None, pict
     hint = ""
     if styles.choice["hints"] and not editing:
         queued = f" ({len(lib.queue)})" if lib.queue else ""
-        hint = (f"? help  / play  f search  o my files  a add  + save  d download  n next  u queue{queued}  p lists  i taste  "
+        hint = (f"? help  / play  f search  o my files  a add  + save  d download  r prev  n next  u queue{queued}  p lists  i taste  "
                 "space pause  m simple  , settings  q quit")
         if width(hint) > cols:
             hint = "? help  / play  f search  d download  u queue  m simple  , settings  q quit"
