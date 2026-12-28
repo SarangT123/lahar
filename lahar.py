@@ -1937,6 +1937,7 @@ class Library:
         self.taste, self.autoplay, self.tab = None, None, 0  # for the taste panel
         self.cached = None, []
         self.message, self.until = "", 0
+        self.credit_until = 0  # easter egg
 
     def say(self, message):
         self.message, self.until = message, time.monotonic() + 4
@@ -2479,9 +2480,32 @@ def current_line(lines, synced, st, offset, mid, height):
     return i, SimpleNamespace(text=now, frac=frac, age=max(0, age), mid=mid, height=height)
 
 
+def draw_credit(c):
+    """Easter egg: "made by Sarang" across the middle."""
+    text = "made by Sarang"
+    mid = c.rows // 2
+    face = yatra_face(text)
+    big = face and big_text(text, max(1, c.cols * 2 - 8), 40, face, (36, 15, -3))
+    half = big[2] // 8 + 1 if big else 1
+    for y in range(mid - half, mid + half + 1):  # clear a band behind it
+        for key in [k for k in c.dots if k[1] == y]:
+            del c.dots[key]
+        if 0 <= y < c.rows:
+            c.text(y, " " * c.cols, WHITE)
+    if not big:
+        c.text(mid, text, mix(0), True)
+        return
+    dots, bw, bh = big
+    x0, y0 = c.cols - bw // 2, mid * 4 - bh // 2
+    for x, y, _ in dots:
+        c.dot(x + x0, y + y0, mix(x / max(1, bw)))
+
+
 def draw_overlays(c, styles, lib, typing, prompt, hint, grey):
     """Panels, messages, and the search prompt or key hints."""
     cols, rows = c.cols, c.rows
+    if time.monotonic() < lib.credit_until:
+        draw_credit(c)
     if lib.view:
         draw_library(c, lib)
     if styles.row is not None:
@@ -2961,6 +2985,8 @@ def main():
                 styles.row = 0
             elif data == "q":
                 break
+            elif data == "S":
+                lib.credit_until = time.monotonic() + 3
             elif data in ("/", "a"):
                 prompt, typing = "play" if data == "/" else "add", ""
             elif data == "f":

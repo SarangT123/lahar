@@ -2,7 +2,7 @@
 
 # lahar
 
-A lyrics visualiser for your terminal: synced lyrics in large Braille lettering, a spectrum, and colours taken from the song's cover. Inspired by [brume](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2FPzN2s%2Fbrume).
+A lyrics visualiser for your terminal: synced lyrics in large Braille lettering, a spectrum, and colours taken from the song's cover. Inspired by [brume](https://github.com/PzN2s/brume).
 
 ## Requirements
 
@@ -24,35 +24,58 @@ sudo pacman -S mpv yt-dlp playerctl python-pillow libraqm harfbuzz fribidi noto-
 
 ## Install
 
-Everything stays in one folder:
+First install the dependencies for your distro.
+
+Arch, CachyOS, Manjaro:
 
 ```
-lahar/
-  lahar.py      the program
-  recommend.py  autoplay and your taste profile
-  edit.py       edit mode
-  taste.db      what it has learned about you (created when you play)
-  styles.py     your own styles (optional)
-  README.md
-  fonts/        Yatra One, the logo typeface (OFL.txt is its licence)
-  logo.svg      the logo
-  state.default.json  starting settings
-  state.json    your settings, saved when you change them (not in git)
+sudo pacman -S --needed git python mpv yt-dlp playerctl python-pillow libraqm noto-fonts ffmpeg cava
 ```
 
-From inside it:
+Debian, Ubuntu, Mint:
 
 ```
-chmod +x lahar.py
-./lahar.py
+sudo apt update
+sudo apt install git python3 mpv yt-dlp playerctl python3-pil fonts-noto ffmpeg cava
 ```
 
-To run it as `lahar` from anywhere, link it instead of copying it:
+Fedora:
 
 ```
+sudo dnf install git python3 mpv yt-dlp playerctl python3-pillow google-noto-sans-fonts ffmpeg-free cava
+```
+
+openSUSE Tumbleweed:
+
+```
+sudo zypper install git python3 mpv yt-dlp playerctl python3-Pillow noto-sans-fonts ffmpeg cava
+```
+
+Void:
+
+```
+sudo xbps-install -S git python3 mpv yt-dlp playerctl python3-Pillow noto-fonts-ttf ffmpeg cava
+```
+
+Then, on any distro:
+
+```
+git clone https://github.com/sarangt123/lahar.git ~/.local/share/lahar-app
 mkdir -p ~/.local/bin
-ln -sf "$PWD/lahar.py" ~/.local/bin/lahar
+chmod +x ~/.local/share/lahar-app/lahar.py
+ln -sf ~/.local/share/lahar-app/lahar.py ~/.local/bin/lahar
+lahar
 ```
+
+Your settings, playlists and history are kept in the same folder.
+
+To update:
+
+```
+git -C ~/.local/share/lahar-app pull
+```
+
+If `lahar` is not found, add `~/.local/bin` to your `PATH`. The `yt-dlp` in Debian and Ubuntu is often too old for YouTube. If playback fails, remove it with `sudo apt remove yt-dlp`, then run `sudo apt install pipx` and `pipx install "yt-dlp[default]"`.
 
 ## Usage
 
@@ -147,7 +170,7 @@ A style that crashes shows its error on the top line and the default takes over.
 * **Small text:** enlarge the window or install `python-pillow`.
 * **Wave ignores the music:** install `cava`. Without it the motion is canned.
 * **Lyrics early or late:** nudge with `[` and `]`.
-* **No lyrics:** they come from [LRCLIB](https://www.google.com/search?q=https%3A%2F%2Flrclib.net), which may not have the track.
+* **No lyrics:** they come from [LRCLIB](https://lrclib.net), which may not have the track.
 * **No cover colours:** your own files don't show cover art yet.
 * **Broken Indic or RTL lyrics (detached letters or `□` boxes):** Pillow needs `libraqm` (HarfBuzz + FriBidi) for complex script shaping, plus modern fonts covering the script (e.g. `noto-fonts`). Check with `python3 -c "from PIL import features; print(features.check('raqm'))"` — if it prints `False` (common with `pip` wheels), install your distro's `python-pillow` alongside `libraqm`, `harfbuzz`, `fribidi` and `noto-fonts`. If `raqm` is `True` and Indic conjuncts or chillus still break, check which font is matched with `fc-match -f "%{file}\n" "sans:bold:charset=0d2e"`: legacy packs like `ttf-indic-otf` lack modern shaping tables and can override `noto-fonts` (remove with `sudo pacman -Rns ttf-indic-otf && fc-cache -fv`).
 
@@ -202,7 +225,7 @@ A playlist is a text file in `playlists/` with one `Artist - Title` per line.
 
 In the playlists view (`p`), `n` makes a playlist, `r` renames it, `x` twice deletes it and `o` opens it. Inside one, `a` adds a song, `d` removes it, `J`/`K` move it, `e` queues it and `+` copies it to another playlist.
 
-To import from Spotify, export the playlist as CSV with [Exportify](https://www.google.com/search?q=https%3A%2F%2Fexportify.app%2F), then press `p`, `i` and enter the file's path, or run:
+To import from Spotify, export the playlist as CSV with [Exportify](https://exportify.app/), then press `p`, `i` and enter the file's path, or run:
 
 ```
 lahar --import ~/Downloads/my_playlist.csv
@@ -251,4 +274,4 @@ A skip means you moved on within the first 30 seconds. A song counts as finished
 
 ## Legal
 
-lahar is not affiliated with or endorsed by YouTube, Google, NetEase or LRCLIB. Songs, lyrics, artwork and videos belong to their owners. You are responsible for following the terms of the services you use and the copyright law where you live. Only download content you own, that is openly licensed, or that you have permission to save. The software comes with no warranty; see [LICENSE](https://www.google.com/search?q=LICENSE).
+lahar is not affiliated with or endorsed by YouTube, Google, NetEase or LRCLIB. Songs, lyrics, artwork and videos belong to their owners. You are responsible for following the terms of the services you use and the copyright law where you live. Only download content you own, that is openly licensed, or that you have permission to save. The software comes with no warranty; see [LICENSE](LICENSE).
